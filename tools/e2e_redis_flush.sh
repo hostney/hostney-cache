@@ -10,9 +10,13 @@
 #   bash tools/e2e_redis_flush.sh
 #
 # E2E_PLUGIN_DIR=<a copy> runs it against another copy; E2E_KEEP=1 keeps it up.
+# E2E_WP_IMAGE picks the WordPress image, E2E_CLI_BASE the WP-CLI image the
+# phpredis build starts from (wordpress:cli-php8.6 for PHP 8.6).
 
 set -uo pipefail
 
+# shellcheck source=tools/e2e/debug_log.sh
+. "$(dirname "$0")/e2e/debug_log.sh"
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 PLUGIN=${E2E_PLUGIN_DIR:-$HERE}
 export MSYS_NO_PATHCONV=1
@@ -20,6 +24,7 @@ export MSYS_NO_PATHCONV=1
 PORT=${E2E_PORT:-18192}
 NAME="hcredis-$PORT"
 WP_IMAGE=${E2E_WP_IMAGE:-wordpress:php8.3-apache}
+CLI_BASE=${E2E_CLI_BASE:-wordpress:cli}
 CLI_IMAGE=hostney-cache-e2e/cli-redis
 SOCK=/var/run/redis/redis-hnysite.sock
 URL="http://localhost:$PORT"
@@ -48,20 +53,26 @@ check() { # check <ok 0|1> <label>
 }
 
 cat > "$BUILD/Dockerfile" <<'EOF'
-FROM wordpress:cli
+ARG CLI_BASE=wordpress:cli
+FROM ${CLI_BASE}
 USER root
+# The PHP 8.6 images ship no pecl: there phpredis is built from PECL's own
+# tarball (what `pecl install redis` downloads) with phpize.
 RUN apk add --no-cache $PHPIZE_DEPS \
- && yes '' | pecl install redis \
+ && if command -v pecl >/dev/null; then yes '' | pecl install redis; \
+    else cd /tmp && curl -fsSL https://pecl.php.net/get/redis -o redis.tgz && tar xzf redis.tgz \
+      && cd redis-*/ && phpize && ./configure && make -j"$(nproc)" && make install \
+      && cd / && rm -rf /tmp/redis.tgz /tmp/redis-*; fi \
  && docker-php-ext-enable redis \
  && apk del $PHPIZE_DEPS \
  && (addgroup -g 33 hnysite 2>/dev/null || true) \
  && adduser -u 33 -D -H -G "$(getent group 33 | cut -d: -f1)" hnysite
 USER 33:33
 EOF
-docker build -q -t "$CLI_IMAGE" "$(cygpath -m "$BUILD" 2>/dev/null || echo "$BUILD")" >/dev/null || { echo "could not build $CLI_IMAGE"; exit 1; }
+docker build -q --build-arg CLI_BASE="$CLI_BASE" -t "$CLI_IMAGE" "$(cygpath -m "$BUILD" 2>/dev/null || echo "$BUILD")" >/dev/null || { echo "could not build $CLI_IMAGE"; exit 1; }
 
 mounts=(-v "$NAME-html:/var/www/html" -v "$PLUGIN:/var/www/html/wp-content/plugins/hostney-cache:ro" -v "$NAME-sock:/var/run/redis")
-db_env=(-e WORDPRESS_DB_HOST="$NAME-db" -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=wp -e WORDPRESS_DB_NAME=wp)
+db_env=(-e WORDPRESS_DB_HOST="$NAME-db" -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=wp -e WORDPRESS_DB_NAME=wp "${E2E_DEBUG_ENV[@]}" -e WORDPRESS_CONFIG_EXTRA="$E2E_DEBUG_EXTRA")
 wpcli() {
     docker run --rm --network "$NAME" "${mounts[@]}" --user 33:33 "${db_env[@]}" "$CLI_IMAGE" wp "$@" 2>>"$ERRS"
 }
@@ -98,6 +109,7 @@ done
 wpcli core install --url="$URL" --title=E2E --admin_user=admin --admin_password=e2e-pass --admin_email=e2e@example.com --skip-email >/dev/null
 wpcli plugin activate hostney-cache >/dev/null
 wpcli plugin is-active hostney-cache || { echo "hostney-cache did not activate - nothing below would mean anything"; exit 1; }
+e2e_debug_canary "$NAME-wp"; check $? "the debug log records PHP messages (canary) - the last check reads it"
 
 [ "$(wpcli eval 'echo wp_using_ext_object_cache() ? "redis" : "none";')" = redis ]; check $? "WP-CLI reaches the account Redis through the drop-in (the 11-01 posix trap would read none)"
 PREFIX=$(wpcli eval 'echo $GLOBALS["wp_object_cache"]->hostney_key_prefix();')
@@ -117,7 +129,7 @@ wpcli cache set hny_probe 43 e2e >/dev/null
 wpcli cache flush >/dev/null
 [ -z "$(rcli GET "deadbeefcafe0000:e2e:neighbour")" ]; check $? "(for contrast) wp cache flush through the drop-in empties the neighbour too"
 
-log=$(grep -iE 'PHP (Warning|Fatal|Notice|Deprecated|Parse)|^(Warning|Fatal error|Deprecated|Notice):' "$ERRS" | grep -i hostney-cache || true)
+log=$(e2e_plugin_messages "$NAME-wp" "$ERRS")
 [ -z "$log" ]; check $? "no PHP warning, notice or error from the plugin"
 [ -n "$log" ] && echo "$log" | head -5
 

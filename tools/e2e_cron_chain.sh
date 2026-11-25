@@ -19,9 +19,12 @@
 #
 # E2E_PLUGIN_DIR=<a copy> runs it against another copy of the plugin (to prove a
 # check fails on a broken one); E2E_KEEP=1 leaves the containers up.
+# E2E_WP_IMAGE / E2E_CLI_IMAGE pick the WordPress and WP-CLI images.
 
 set -uo pipefail
 
+# shellcheck source=tools/e2e/debug_log.sh
+. "$(dirname "$0")/e2e/debug_log.sh"
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 PLUGIN=${E2E_PLUGIN_DIR:-$HERE}
 RIG="$HERE/tools/e2e/hostney-e2e-rig.php"
@@ -35,7 +38,7 @@ URL="http://localhost:$PORT"
 LOG=/var/www/html/wp-content/hny-rig.log
 POSTS=${E2E_POSTS:-30}
 
-EXTRA="define('WP_DEBUG', true); define('WP_DEBUG_LOG', '/tmp/wp-debug.log'); define('WP_DEBUG_DISPLAY', false); if (!empty(\$_SERVER['HTTP_HOST'])) { define('WP_HOME', 'http://' . \$_SERVER['HTTP_HOST']); define('WP_SITEURL', 'http://' . \$_SERVER['HTTP_HOST']); }"
+EXTRA="$E2E_DEBUG_EXTRA if (!empty(\$_SERVER['HTTP_HOST'])) { define('WP_HOME', 'http://' . \$_SERVER['HTTP_HOST']); define('WP_SITEURL', 'http://' . \$_SERVER['HTTP_HOST']); }"
 
 teardown() {
     docker rm -f "$NAME-wp" "$NAME-db" >/dev/null 2>&1 || true
@@ -56,7 +59,7 @@ check() { # check <ok 0|1> <label>
     if [ "$1" = 0 ]; then echo "PASS  $2"; else echo "FAIL  $2"; failed=$((failed + 1)); fi
 }
 mounts=(-v "$NAME-html:/var/www/html" -v "$PLUGIN:/var/www/html/wp-content/plugins/hostney-cache:ro" -v "$RIG:/var/www/html/wp-content/mu-plugins/hostney-e2e-rig.php:ro")
-db_env=(-e WORDPRESS_DB_HOST="$NAME-db" -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=wp -e WORDPRESS_DB_NAME=wp -e WORDPRESS_CONFIG_EXTRA="$EXTRA")
+db_env=(-e WORDPRESS_DB_HOST="$NAME-db" -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=wp -e WORDPRESS_DB_NAME=wp "${E2E_DEBUG_ENV[@]}" -e WORDPRESS_CONFIG_EXTRA="$EXTRA")
 wpcli() { docker run --rm --network "$NAME" "${mounts[@]}" --user 33:33 "${db_env[@]}" "$CLI_IMAGE" wp "$@" 2>/dev/null; }
 sql() { docker exec -e MYSQL_PWD=wp "$NAME-db" mysql -h127.0.0.1 -uwp -N -e "$1" wp; }
 state_raw() { sql "SELECT option_value FROM wp_options WHERE option_name='hostney_cache_warm_state'"; }
@@ -83,6 +86,7 @@ done
 wpcli core install --url="$URL" --title=E2E --admin_user=admin --admin_password=e2e-pass --admin_email=e2e@example.com --skip-email >/dev/null
 wpcli plugin activate hostney-cache >/dev/null
 wpcli plugin is-active hostney-cache || { echo "hostney-cache did not activate - nothing below would mean anything"; exit 1; }
+e2e_debug_canary "$NAME-wp"; check $? "the debug log records PHP messages (canary) - the last check reads it"
 for i in $(seq 1 "$POSTS"); do wpcli post create --post_title="Post $i" --post_status=publish >/dev/null; done
 wpcli rewrite structure '/%postname%/' >/dev/null
 # Each page takes 150 ms and a batch warms for 1 s: the run needs several batches.
@@ -121,6 +125,12 @@ wpcli eval 'update_option( "hostney_cache_warm_state", array( "status" => "runni
 wpcli eval '( new Hostney_Cache_Warmer( new Hostney_Cache_Purger() ) )->get_state();' >/dev/null
 [ "$(state_str status)" = failed ]; check $? "a run nothing moved for five minutes is SAVED as failed ($(state_str status))"
 [ "$(state_int finished_at)" = "$(state_int updated_at)" ]; check $? "its finished_at is when it last moved"
+
+# Nothing above may have warned (the web requests, the cron chain and WP-CLI all
+# write the same debug log).
+log=$(e2e_plugin_messages "$NAME-wp")
+[ -z "$log" ]; check $? "no PHP warning, notice or error from the plugin"
+[ -n "$log" ] && echo "$log" | head -5
 
 echo
 echo "$((total - failed)) passed, $failed failed"

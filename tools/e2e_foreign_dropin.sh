@@ -12,10 +12,17 @@
 # "Keep this drop-in" quiets the first two for THAT plugin only; another
 # plugin's drop-in brings it back; "Replace" writes Hostney Cache's drop-in and
 # forgets the kept choice; no PHP warning or error in the log.
+#
+# E2E_PLUGIN_DIR=<a copy> runs it against another copy of the plugin;
+# E2E_WP_IMAGE / E2E_CLI_IMAGE pick the WordPress and WP-CLI images.
 
 set -uo pipefail
 
+# shellcheck source=tools/e2e/debug_log.sh
+. "$(dirname "$0")/e2e/debug_log.sh"
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
+PLUGIN=${E2E_PLUGIN_DIR:-$HERE}
+CLI_IMAGE=${E2E_CLI_IMAGE:-wordpress:cli}
 export MSYS_NO_PATHCONV=1
 
 PORT=${E2E_PORT:-18190}
@@ -52,9 +59,10 @@ wpcli() {
     # The plugin is a bind mount over the volume in the web container, so this
     # container needs the same mount or WP-CLI sees no hostney-cache at all.
     docker run --rm --network "$NAME" -v "$NAME-html:/var/www/html" --user 33:33 \
-        -v "$HERE:/var/www/html/wp-content/plugins/hostney-cache:ro" \
+        -v "$PLUGIN:/var/www/html/wp-content/plugins/hostney-cache:ro" \
         -e WORDPRESS_DB_HOST="$NAME-db" -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=wp -e WORDPRESS_DB_NAME=wp \
-        wordpress:cli wp "$@"
+        "${E2E_DEBUG_ENV[@]}" -e WORDPRESS_CONFIG_EXTRA="$E2E_DEBUG_EXTRA" \
+        "$CLI_IMAGE" wp "$@"
 }
 dropin() { # dropin <plugin name>: a header-only foreign object-cache.php (harmless: WordPress falls back to its own cache)
     printf '<?php\n/**\n * Plugin Name: %s\n */\n' "$1" | docker exec -i -u 33:33 "$NAME-wp" sh -c 'cat > /var/www/html/wp-content/object-cache.php'
@@ -88,9 +96,9 @@ done
 docker volume create "$NAME-html" >/dev/null
 docker run -d --name "$NAME-wp" --network "$NAME" -p "$PORT:80" \
     -e WORDPRESS_DB_HOST="$NAME-db" -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=wp -e WORDPRESS_DB_NAME=wp \
-    -e WORDPRESS_CONFIG_EXTRA="define('WP_DEBUG', true); define('WP_DEBUG_LOG', '/tmp/wp-debug.log'); define('WP_DEBUG_DISPLAY', false);" \
+    "${E2E_DEBUG_ENV[@]}" -e WORDPRESS_CONFIG_EXTRA="$E2E_DEBUG_EXTRA" \
     -v "$NAME-html:/var/www/html" \
-    -v "$HERE:/var/www/html/wp-content/plugins/hostney-cache:ro" \
+    -v "$PLUGIN:/var/www/html/wp-content/plugins/hostney-cache:ro" \
     "$WP_IMAGE" >/dev/null
 for _ in $(seq 1 90); do
     curl -fs "$URL/wp-admin/install.php" >/dev/null && break
@@ -102,6 +110,7 @@ wpcli plugin activate hostney-cache >/dev/null
 wpcli option get siteurl >/dev/null || { echo "WordPress did not install"; exit 1; }
 # Without this, every "no banner" check below passes for the wrong reason.
 wpcli plugin is-active hostney-cache || { echo "hostney-cache did not activate - nothing below would mean anything"; exit 1; }
+e2e_debug_canary "$NAME-wp"; check $? "the debug log records PHP messages (canary) - the last check reads it"
 
 # activate() installed Hostney's own drop-in into the free slot - no banner then.
 curl -s -c "$JAR" -b "wordpress_test_cookie=WP%20Cookie%20check" \
@@ -161,7 +170,7 @@ wpcli plugin deactivate hostney-cache >/dev/null
 wpcli option get hostney_cache_kept_foreign_dropin >/dev/null 2>&1; [ $? != 0 ]; check $? "deactivate() removes the kept choice (and runs under WP-CLI)"
 
 # Nothing above may have warned.
-log=$(docker exec "$NAME-wp" sh -c 'cat /tmp/wp-debug.log 2>/dev/null' | grep -iE 'PHP (Warning|Fatal|Notice|Deprecated|Parse)' | grep -i hostney-cache || true)
+log=$(e2e_plugin_messages "$NAME-wp")
 [ -z "$log" ]; check $? "no PHP warning, notice or error from the plugin"
 [ -n "$log" ] && echo "$log" | head -5
 
