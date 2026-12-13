@@ -4,7 +4,7 @@ Tags: cache, nginx, redis, memcached, performance
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.4
+Stable tag: 1.3.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,6 +55,9 @@ After an update the cache is cleared, because a page cached before it can point 
 Both print one line of JSON.
 
 == Changelog ==
+
+= 1.3.5 =
+* Fix: launching a WooCommerce store (WooCommerce > Home, "Launch your store") now clears the page cache. Launching changes only a setting, so pages cached while the store was coming soon could keep showing the coming soon page to visitors after the launch. Putting a store back into Coming soon clears it too
 
 = 1.3.4 =
 * Fix: a pre-fetch running on WordPress's scheduled tasks (WP-Cron) could stop halfway and stay "running". Each batch waited for a visit to reach WordPress, and on a cached site almost none do. Each batch now starts the next one itself, so a pre-fetch after an update finishes on its own

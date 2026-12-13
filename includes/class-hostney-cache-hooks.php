@@ -37,6 +37,20 @@ class Hostney_Cache_Hooks {
         add_action( 'deactivated_plugin', array( $this, 'on_plugin_switch' ), 10, 0 );
         add_action( 'customize_save_after', array( $this, 'on_plugin_switch' ), 10, 0 );
 
+        // ⚠⚠ A STORE'S VISIBILITY IS AN OPTION, NOT CONTENT (1.3.5). WooCommerce's Coming soon mode (9.1+) is two
+        // options, and "Launch your store" (WooCommerce > Home, or Settings > Site visibility) changes only them - no
+        // post, no plugin switch, nothing the hooks above see. While a store is coming soon every page a visitor gets
+        // is WooCommerce's coming soon page, and a cached copy of it outlived the launch (up to the cache's lifetime with
+        // "Ignore Cache-Control" on); the other way, a store put back into Coming soon kept serving its cached pages.
+        // So a change either way purges every page. WordPress fires update_option_{name} only when the value really
+        // changes, add_option_{name} when the option is first written (WooCommerce's first wp-admin load, Hostney's
+        // WooCommerce install) and delete_option_{name} when it goes.
+        foreach ( array( 'woocommerce_coming_soon', 'woocommerce_store_pages_only' ) as $option ) {
+            add_action( 'add_option_' . $option, array( $this, 'on_store_visibility_change' ), 10, 0 );
+            add_action( 'update_option_' . $option, array( $this, 'on_store_visibility_change' ), 10, 0 );
+            add_action( 'delete_option_' . $option, array( $this, 'on_store_visibility_change' ), 10, 0 );
+        }
+
         // Post status transitions (publish, update, trash, untrash)
         add_action( 'transition_post_status', array( $this, 'on_post_status_change' ), 10, 3 );
 
@@ -101,6 +115,15 @@ class Hostney_Cache_Hooks {
      * that broke something, and each would restart the run.
      */
     public function on_plugin_switch() {
+        $this->purger->queue_full_purge();
+    }
+
+    /**
+     * A WooCommerce store's visibility changed (Coming soon on or off, "store pages only"): purge every page.
+     *
+     * No pre-fetch: a launch is one click, and the pages visitors ask for next are cached again as they come.
+     */
+    public function on_store_visibility_change() {
         $this->purger->queue_full_purge();
     }
 
