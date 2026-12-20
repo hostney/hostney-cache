@@ -258,9 +258,8 @@ class Hostney_Cache_Dropin {
         // indistinguishable from a current one, which is the bug 1.2.1 fixes.
         $contents = str_replace( self::VERSION_PLACEHOLDER, HOSTNEY_CACHE_VERSION, $contents );
 
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Writing wp-content drop-in
-        $written = file_put_contents( $dest, $contents );
-        if ( $written === false ) {
+        $written = $this->write_whole( $dest, $contents );
+        if ( ! $written ) {
             return array(
                 'success' => false,
                 'message' => 'Could not write object-cache.php. Check file permissions on wp-content/.',
@@ -286,6 +285,54 @@ class Hostney_Cache_Dropin {
             'success' => true,
             'message' => 'Object cache drop-in installed.' . $warning,
         );
+    }
+
+    /**
+     * Put $contents at $dest in one step: a temporary file beside it, renamed
+     * over it.
+     *
+     * ⚠ WHY NOT file_put_contents( $dest ). That truncates the file first and
+     * writes after, and EVERY request loads object-cache.php while WordPress
+     * boots - maybe_upgrade() runs this on a live site after each plugin update.
+     * A request starting inside that window loaded an empty file (that request
+     * ran with no object cache) or a half-written one (a parse error: one white
+     * page). rename() swaps the whole file at once: a request loads the old
+     * drop-in or the new one, never a piece.
+     *
+     * Falls back to writing in place when the temporary file cannot be made -
+     * a hardened wp-content the site user cannot create files in, while the
+     * drop-in itself stays writable. That is how every install worked before.
+     *
+     * The temporary name ends in .tmp, never .php: for the moment it exists, a
+     * visitor asking for it gets a file, not a script.
+     *
+     * @return bool
+     */
+    private function write_whole( $dest, $contents ) {
+        $tmp = dirname( $dest ) . '/.object-cache.php.' . wp_generate_password( 12, false ) . '.tmp';
+
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Writing wp-content drop-in
+        $written = @file_put_contents( $tmp, $contents );
+        if ( $written === strlen( $contents ) ) {
+            // A drop-in that is already there keeps its permissions.
+            if ( file_exists( $dest ) ) {
+                $mode = @fileperms( $dest );
+                if ( $mode !== false ) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Matching the file it replaces
+                    @chmod( $tmp, $mode & 0777 );
+                }
+            }
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- The atomic swap is the point
+            if ( @rename( $tmp, $dest ) ) {
+                return true;
+            }
+        }
+        if ( file_exists( $tmp ) ) {
+            wp_delete_file( $tmp );
+        }
+
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Writing wp-content drop-in
+        return file_put_contents( $dest, $contents ) === strlen( $contents );
     }
 
     /**

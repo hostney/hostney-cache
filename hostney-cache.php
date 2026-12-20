@@ -3,7 +3,7 @@
  * Plugin Name: Hostney Cache
  * Plugin URI: https://www.hostney.com
  * Description: Automatic nginx page cache and Redis or Memcached object cache management for Hostney hosting.
- * Version: 1.3.5
+ * Version: 1.3.6
  * Author: Hostney
  * Author URI: https://www.hostney.com
  * License: GPL v2 or later
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'HOSTNEY_CACHE_VERSION', '1.3.5' );
+define( 'HOSTNEY_CACHE_VERSION', '1.3.6' );
 define( 'HOSTNEY_CACHE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'HOSTNEY_CACHE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 
@@ -143,8 +143,10 @@ class Hostney_Cache {
 
     /**
      * Plugin activation
+     *
+     * @param bool $network_wide activated for every site of a network
      */
-    public function activate() {
+    public function activate( $network_wide = false ) {
         if ( version_compare( PHP_VERSION, '7.4', '<' ) ) {
             deactivate_plugins( plugin_basename( __FILE__ ) );
             wp_die( 'Hostney Cache requires PHP 7.4 or later.' );
@@ -175,16 +177,21 @@ class Hostney_Cache {
         //
         // NEVER OVER A FOREIGN DROP-IN. install() refuses without $force, and
         // nothing here passes it. A site running Object Cache Pro keeps it.
+        //
+        // ⚠ ON A NETWORK, NOT FROM ONE SUBSITE (1.3.6): the file serves every site
+        // of it (Hostney_Cache_Object_Cache::may_act_beyond_this_site()).
         $dropin = new Hostney_Cache_Dropin();
-        if ( $dropin->get_status() === 'not_installed' ) {
+        if ( $dropin->get_status() === 'not_installed' && ( $network_wide || Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) ) {
             $dropin->install();
         }
     }
 
     /**
      * Plugin deactivation
+     *
+     * @param bool $network_wide deactivated for every site of a network
      */
-    public function deactivate() {
+    public function deactivate( $network_wide = false ) {
         delete_option( 'hostney_cache_log' );
 
         // A queued warm-up outlives the plugin otherwise: the cron event stays
@@ -202,6 +209,16 @@ class Hostney_Cache {
         // out which keys were ours - they would sit in the account's shared
         // Redis as unattributable entries, counting against the memory limit of
         // sites that had nothing to do with them, until eviction.
+        //
+        // ⚠ NOT FOR ONE SUBSITE OF A NETWORK (1.3.6). The drop-in is one file for
+        // every site of the network and the prefix is the whole install's: a
+        // subsite administrator switching the plugin off on their own site took
+        // object caching away from all of them. Only a network-wide
+        // deactivation, or a network administrator, removes it.
+        if ( ! $network_wide && ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            return;
+        }
+
         $prefix = $this->object_cache->registry()->local_prefix();
         $this->object_cache->flush_site();
         if ( $prefix !== '' ) {

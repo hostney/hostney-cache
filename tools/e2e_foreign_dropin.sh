@@ -12,6 +12,9 @@
 # "Keep this drop-in" quiets the first two for THAT plugin only; another
 # plugin's drop-in brings it back; "Replace" writes Hostney Cache's drop-in and
 # forgets the kept choice; no PHP warning or error in the log.
+# Since 1.3.6 also: the drop-in renamed into place (in place only when
+# wp-content is not writable), the stylesheet loads nothing from another host,
+# and Heartbeat "Only where it is needed" keeps it for whatever needs it.
 #
 # E2E_PLUGIN_DIR=<a copy> runs it against another copy of the plugin;
 # E2E_WP_IMAGE / E2E_CLI_IMAGE pick the WordPress and WP-CLI images.
@@ -157,6 +160,50 @@ head -c 400 < <(docker exec "$NAME-wp" cat /var/www/html/wp-content/object-cache
 wpcli option get hostney_cache_kept_foreign_dropin >/dev/null 2>&1; [ $? != 0 ]; check $? "Replace forgets the kept choice"
 fetch /wp-admin/
 ! has "$BANNER"; check $? "replaced: no banner"
+
+# 1.3.6: the drop-in is written beside itself and renamed over, never truncated
+# in place - a request booting mid-write read an empty or half-written file.
+# A new inode = renamed; the same inode = written in place.
+inode() { docker exec "$NAME-wp" stat -c %i /var/www/html/wp-content/object-cache.php; }
+tmp_left() { docker exec "$NAME-wp" sh -c 'ls -A /var/www/html/wp-content' | grep -c '\.tmp$'; }
+before=$(inode)
+wpcli eval '$r = ( new Hostney_Cache_Dropin() )->install( true ); echo $r["success"] ? "ok" : $r["message"];' | grep -qx ok; check $? "a reinstall over our own drop-in succeeds"
+after=$(inode)
+[ -n "$before" ] && [ "$before" != "$after" ]; check $? "the drop-in is renamed into place, never rewritten in place (inode $before -> $after)"
+[ "$(tmp_left)" = 0 ]; check $? "no temporary file left in wp-content"
+# A wp-content the site cannot create files in, with the drop-in itself writable:
+# the install still works, written in place as before.
+docker exec -u 0 "$NAME-wp" chmod 555 /var/www/html/wp-content
+before=$(inode)
+wpcli eval '$r = ( new Hostney_Cache_Dropin() )->install( true ); echo $r["success"] ? "ok" : $r["message"];' | grep -qx ok; check $? "wp-content not writable, drop-in writable: the install still works"
+[ "$before" = "$(inode)" ] && [ "$(tmp_left)" = 0 ]; check $? "... written in place, nothing left behind"
+docker exec -u 0 "$NAME-wp" chmod 755 /var/www/html/wp-content
+head -c 400 < <(docker exec "$NAME-wp" cat /var/www/html/wp-content/object-cache.php) | grep -qF "Hostney Cache Drop-in"; check $? "the drop-in is whole after both"
+
+# 1.3.6: the plugin page loads nothing from another host (a Google web font until then).
+docker exec "$NAME-wp" cat /var/www/html/wp-content/plugins/hostney-cache/admin/css/cache.css | grep -qiE "(@import|url\()[[:space:]]*(url\()?[[:space:]]*['\"]?[[:space:]]*(https?:)?//"; [ $? != 0 ]; check $? "the admin stylesheet loads nothing from another host"
+
+# Heartbeat "Only where it is needed" (1.3.6): taken off the queue, never
+# deregistered - a script that needs it brings it back. Deregistered (until
+# 1.3.5), WordPress dropped every script depending on it, and the Customizer's.
+hb() { has 'id="heartbeat-js"' || has "id='heartbeat-js'"; }
+fetch /wp-admin/
+hb; check $? "Heartbeat, Normal: on the Dashboard (control)"
+wpcli eval 'Hostney_Cache_Settings::save( array( "heartbeat_mode" => "minimal" ) );' >/dev/null
+fetch /wp-admin/
+! hb && ! has 'wp-auth-check-js'; check $? "Heartbeat, minimal: off the Dashboard, and the session dialog with it"
+printf '%s\n' '<?php' \
+    'add_action( "admin_enqueue_scripts", function () {' \
+    '    wp_enqueue_script( "hny-needs-heartbeat", includes_url( "js/wp-util.js" ), array( "heartbeat" ), "1", true );' \
+    '} );' | docker exec -i -u 33:33 "$NAME-wp" sh -c 'mkdir -p /var/www/html/wp-content/mu-plugins && cat > /var/www/html/wp-content/mu-plugins/hny-needs-heartbeat.php'
+fetch /wp-admin/
+hb && has 'hny-needs-heartbeat-js'; check $? "Heartbeat, minimal: a plugin script built on it loads, and brings it back"
+docker exec "$NAME-wp" rm -f /var/www/html/wp-content/mu-plugins/hny-needs-heartbeat.php
+fetch /wp-admin/post-new.php
+hb; check $? "Heartbeat, minimal: kept in the post editor"
+fetch /wp-admin/customize.php
+hb; check $? "Heartbeat, minimal: kept in the Customizer (changeset locking)"
+wpcli eval 'Hostney_Cache_Settings::save( array( "heartbeat_mode" => "default" ) );' >/dev/null
 
 # A kept choice cannot be written without a foreign drop-in in place.
 post hostney_object_cache_keep_foreign_dropin

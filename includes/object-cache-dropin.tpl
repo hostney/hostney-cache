@@ -239,6 +239,52 @@ class WP_Object_Cache {
     /** @var int */
     public $cache_misses = 0;
 
+    /**
+     * How many times a Redis counter change is tried when another request
+     * changes the same key between our read and our write (see
+     * redis_change_counter()). Each try is a few round trips on a local socket.
+     */
+    const COUNTER_ATTEMPTS = 10;
+
+    /**
+     * A counter change inside Redis (see redis_change_counter()). KEYS[1] = the
+     * key, ARGV[1] = the offset. Answers {0} for a missing key, {1, "<new>"}
+     * when it changed a stored integer, {2} for anything else (the caller then
+     * takes the WATCH way). Keeps the key's expiry; never below 0.
+     *
+     * ⚠ ONLY `i:<n>;` - EXACTLY THE BYTES PHP's serialize() WRITES FOR AN INT, and
+     * what it writes back must stay that, or the next get() cannot unserialize
+     * it. At most 15 digits: Lua 5.1 numbers are doubles, exact to 2^53. The new
+     * value goes back as a STRING so nothing rounds it on the way out.
+     */
+    const COUNTER_SCRIPT = <<<'LUA'
+local v = redis.call('GET', KEYS[1])
+if not v then return {0} end
+local digits = string.match(v, '^i:(%-?%d+);$')
+if not digits or string.len(digits) > 15 then return {2} end
+local n = tonumber(digits) + tonumber(ARGV[1])
+if n < 0 then n = 0 end
+local s = string.format('%d', n)
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl > 0 then
+  redis.call('SET', KEYS[1], 'i:' .. s .. ';', 'PX', ttl)
+else
+  redis.call('SET', KEYS[1], 'i:' .. s .. ';')
+end
+return {1, s}
+LUA;
+
+    /** Keys asked for per SCAN round trip when wp_cache_flush() clears this install's keys. */
+    const FLUSH_SCAN_COUNT = 500;
+
+    /**
+     * How many keys of the whole account wp_cache_flush() may walk past before
+     * it gives up on clearing only this install's keys and empties the
+     * instance instead (see redis_flush_own_keys()). HOSTNEY_CACHE_FLUSH_SCAN_LIMIT
+     * in wp-config.php overrides it.
+     */
+    const FLUSH_SCAN_MAX_KEYS = 250000;
+
     public function __construct() {
         global $blog_id;
 
@@ -720,54 +766,24 @@ class WP_Object_Cache {
     }
 
     public function incr( $key, $offset = 1, $group = 'default' ) {
-        if ( empty( $group ) ) {
-            $group = 'default';
-        }
-
-        $cache_key = $this->build_key( $key, $group );
-
-        if ( $this->is_non_persistent( $group ) || ! $this->connected ) {
-            if ( ! isset( $this->cache[ $cache_key ] ) || ! is_numeric( $this->cache[ $cache_key ] ) ) {
-                return false;
-            }
-            $this->cache[ $cache_key ] = max( 0, (int) $this->cache[ $cache_key ] + (int) $offset );
-            return $this->cache[ $cache_key ];
-        }
-
-        if ( $this->engine === 'redis' ) {
-            try {
-                // ⚠ INCRBY NEEDS A RAW INTEGER, and OPT_SERIALIZER wrapped
-                // every value in a PHP-serialized string. Without switching the
-                // serializer off for this call, incr on a value we set() would
-                // fail with a type error. Restored immediately afterwards.
-                $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE );
-                if ( ! $this->client->exists( $cache_key ) ) {
-                    $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
-                    return false;
-                }
-                $result = $this->client->incrBy( $cache_key, (int) $offset );
-                if ( $result < 0 ) {
-                    // WordPress clamps counters at zero.
-                    $this->client->set( $cache_key, 0 );
-                    $result = 0;
-                }
-                $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
-            } catch ( Exception $e ) {
-                $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
-                return false;
-            }
-        } else {
-            $result = $this->client->increment( $cache_key, $offset );
-        }
-
-        if ( $result !== false ) {
-            $this->cache[ $cache_key ] = $result;
-        }
-
-        return $result;
+        return $this->change_counter( $key, (int) $offset, $group );
     }
 
     public function decr( $key, $offset = 1, $group = 'default' ) {
+        return $this->change_counter( $key, - (int) $offset, $group );
+    }
+
+    /**
+     * wp_cache_incr() / wp_cache_decr(), on WordPress's own rules
+     * (WP_Object_Cache::incr in core): a key that does not exist answers false;
+     * a value that is not a number counts as 0; the result never goes below 0.
+     *
+     * @param string $key
+     * @param int    $offset positive to count up, negative to count down
+     * @param string $group
+     * @return int|float|false the new value, false when the key does not exist
+     */
+    private function change_counter( $key, $offset, $group ) {
         if ( empty( $group ) ) {
             $group = 'default';
         }
@@ -775,33 +791,16 @@ class WP_Object_Cache {
         $cache_key = $this->build_key( $key, $group );
 
         if ( $this->is_non_persistent( $group ) || ! $this->connected ) {
-            if ( ! isset( $this->cache[ $cache_key ] ) || ! is_numeric( $this->cache[ $cache_key ] ) ) {
+            if ( ! array_key_exists( $cache_key, $this->cache ) ) {
                 return false;
             }
-            $this->cache[ $cache_key ] = max( 0, (int) $this->cache[ $cache_key ] - (int) $offset );
+            $this->cache[ $cache_key ] = self::counter_after( $this->cache[ $cache_key ], $offset );
             return $this->cache[ $cache_key ];
         }
 
-        if ( $this->engine === 'redis' ) {
-            try {
-                $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE );
-                if ( ! $this->client->exists( $cache_key ) ) {
-                    $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
-                    return false;
-                }
-                $result = $this->client->decrBy( $cache_key, (int) $offset );
-                if ( $result < 0 ) {
-                    $this->client->set( $cache_key, 0 );
-                    $result = 0;
-                }
-                $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
-            } catch ( Exception $e ) {
-                $this->client->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
-                return false;
-            }
-        } else {
-            $result = $this->client->decrement( $cache_key, $offset );
-        }
+        $result = $this->engine === 'redis'
+            ? $this->redis_change_counter( $cache_key, $offset )
+            : $this->memcached_change_counter( $cache_key, $offset );
 
         if ( $result !== false ) {
             $this->cache[ $cache_key ] = $result;
@@ -810,6 +809,140 @@ class WP_Object_Cache {
         return $result;
     }
 
+    /** A counter's value after a change, the way WordPress's own cache works it out. */
+    private static function counter_after( $value, $offset ) {
+        $value = ( is_numeric( $value ) ? $value : 0 ) + $offset;
+        return $value < 0 ? 0 : $value;
+    }
+
+    /**
+     * Change a counter in Redis: read it, work out the new value, write it back -
+     * atomically (WATCH + MULTI), keeping the key's expiry.
+     *
+     * ⚠⚠ NEVER INCRBY. Every value this class writes is PHP-serialized
+     * (OPT_SERIALIZER): a counter set to 5 is stored as the bytes `i:5;`, and
+     * Redis refuses INCRBY on those. Until 1.3.6 incr() switched the serializer
+     * off and called INCRBY, so it answered false for every counter WordPress
+     * code had written with wp_cache_set() or wp_cache_add() - no counter worked
+     * on Redis at all, while Memcached and the no-engine fallback counted fine.
+     * Switching the serializer back before a write (to "fix" the format) would
+     * not help either: the next INCRBY meets the serialized bytes again.
+     *
+     * The value is read and written THROUGH the serializer, like every other
+     * value: a fresh request reads an int back, not a string. A raw integer some
+     * older code left behind reads as a numeric string and still counts.
+     *
+     * Two ways, the first one nearly always: COUNTER_SCRIPT changes a stored
+     * integer (`i:<n>;`, what the serializer writes for an int) inside Redis in
+     * one round trip - atomic, so it never loses a race. Anything else (a float,
+     * a numeric string, a value that is not a number, a server refusing
+     * scripts) goes the WATCH way, which retries when another request changed
+     * the key in between: under eight processes hammering one key that alone
+     * gave up on 1 change in 60.
+     *
+     * @return int|float|false
+     */
+    private function redis_change_counter( $cache_key, $offset ) {
+        try {
+            $done = $this->client->eval( self::COUNTER_SCRIPT, array( $cache_key, (string) $offset ), 1 );
+            if ( is_array( $done ) && isset( $done[0] ) ) {
+                if ( (int) $done[0] === 0 ) {
+                    return false;
+                }
+                if ( (int) $done[0] === 1 && isset( $done[1] ) ) {
+                    return (int) $done[1];
+                }
+            }
+        } catch ( Exception $e ) {
+            // Scripts refused, or the script failed: the WATCH way below.
+        }
+
+        try {
+            for ( $attempt = 0; $attempt < self::COUNTER_ATTEMPTS; $attempt++ ) {
+                if ( $attempt > 0 ) {
+                    // Lost a race: step aside a moment, longer each time, so the
+                    // requests contending for the key stop colliding in step.
+                    usleep( mt_rand( 100, 500 ) * $attempt );
+                }
+                $this->client->watch( $cache_key );
+
+                $current = $this->client->get( $cache_key );
+                if ( $current === false && ! $this->client->exists( $cache_key ) ) {
+                    $this->client->unwatch();
+                    return false;
+                }
+
+                // -1 = no expiry, -2 = gone since the read (WATCH sees that too).
+                $ttl  = (int) $this->client->pttl( $cache_key );
+                $next = self::counter_after( $current, $offset );
+
+                $this->client->multi();
+                if ( $ttl > 0 ) {
+                    $this->client->set( $cache_key, $next, array( 'px' => $ttl ) );
+                } else {
+                    $this->client->set( $cache_key, $next );
+                }
+                $done = $this->client->exec();
+
+                // An aborted EXEC (the key changed after WATCH) answers false or
+                // null depending on the phpredis version: read it again.
+                if ( is_array( $done ) && ! empty( $done[0] ) ) {
+                    return $next;
+                }
+            }
+        } catch ( Exception $e ) {
+            // Never leave the connection inside a transaction or a WATCH: every
+            // later call of this request would queue instead of running.
+            try {
+                $this->client->discard();
+            } catch ( Exception $ignored ) {
+                // Not in a transaction.
+            }
+            try {
+                $this->client->unwatch();
+            } catch ( Exception $ignored ) {
+                // Nothing watched.
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Memcached counts natively. Its increment takes no negative offset, so a
+     * decrement goes to decrement() (which stops at 0 by itself). A value that
+     * is not a number fails there, where WordPress's own cache would count it as
+     * 0: an accepted difference - Memcached has no atomic read-and-replace a
+     * counter could use without a CAS loop per PHP extension version.
+     */
+    private function memcached_change_counter( $cache_key, $offset ) {
+        return $offset < 0
+            ? $this->client->decrement( $cache_key, - $offset )
+            : $this->client->increment( $cache_key, $offset );
+    }
+
+    /**
+     * wp_cache_flush(): empty the cache.
+     *
+     * ⚠⚠ ON REDIS, THIS INSTALL'S KEYS ONLY (1.3.6). There is ONE Redis per
+     * hosting account, shared by every site on it, and flushDB empties all of
+     * them. WordPress itself calls wp_cache_flush() twice in every database
+     * upgrade (wp_upgrade()), as do plenty of plugins on a settings save - so
+     * each of those, on any one site, dropped every other site's cache on the
+     * account. The keys under this install's prefix are what wp_cache_flush()
+     * means; the rest belong to other installs.
+     *
+     * ⚠⚠ BUT A FLUSH THAT CANNOT FINISH FALLS BACK TO flushDB - the opposite of
+     * Hostney_Cache_Object_Cache::flush_site(), which refuses to widen, and both
+     * are right. That one is a person asking to clear one site; telling them it
+     * worked while clearing everyone would be a lie. This one is WordPress asking
+     * for its cache to be empty, usually because what is cached no longer matches
+     * the database. Leaving some of this install's keys behind would serve stale
+     * data; emptying the neighbours too is only a cold cache for them, and was
+     * what every flush did before.
+     *
+     * Memcached cannot list keys by prefix: there, a flush stays account-wide.
+     */
     public function flush() {
         $this->cache = array();
 
@@ -818,17 +951,83 @@ class WP_Object_Cache {
         }
 
         if ( $this->engine === 'redis' ) {
-            try {
-                // flushDB, not flushAll: the instance is configured with a
-                // single database, so they are equivalent today and flushDB
-                // stays correct if that ever changes.
-                return (bool) $this->client->flushDB();
-            } catch ( Exception $e ) {
-                return false;
-            }
+            return $this->redis_flush_own_keys();
         }
 
         return $this->client->flush();
+    }
+
+    /**
+     * Delete every key under this install's prefix, walking the account's
+     * keyspace with SCAN (never KEYS: KEYS blocks an instance serving other live
+     * sites for the whole walk).
+     *
+     * ⚠ SCAN_NORETRY, AND THE LOOP COMPARES WITH false. Without retry, a round
+     * trip whose slice of the keyspace matched nothing answers an EMPTY array -
+     * normal mid-walk. A truthiness loop would stop there with keys left behind.
+     * NORETRY rather than RETRY because the rounds are what the limit counts:
+     * with RETRY phpredis loops inside one call through any number of rounds.
+     */
+    private function redis_flush_own_keys() {
+        // 12 hex characters and a colon (site_salt() -> md5): no glob
+        // metacharacter can reach the MATCH pattern. Anything else = no scoped
+        // flush.
+        if ( ! preg_match( '/^[0-9a-f]{12}:$/', $this->key_prefix ) ) {
+            return $this->redis_flush_everything();
+        }
+
+        $limit = defined( 'HOSTNEY_CACHE_FLUSH_SCAN_LIMIT' ) ? max( 1, (int) HOSTNEY_CACHE_FLUSH_SCAN_LIMIT ) : self::FLUSH_SCAN_MAX_KEYS;
+
+        try {
+            if ( defined( 'Redis::OPT_SCAN' ) && defined( 'Redis::SCAN_NORETRY' ) ) {
+                $this->client->setOption( Redis::OPT_SCAN, Redis::SCAN_NORETRY );
+            }
+
+            $walked   = 0;
+            $iterator = null;
+            while ( ( $keys = $this->client->scan( $iterator, $this->key_prefix . '*', self::FLUSH_SCAN_COUNT ) ) !== false ) {
+                if ( ! empty( $keys ) ) {
+                    $this->delete_keys( $keys );
+                }
+
+                // Each round looks at about FLUSH_SCAN_COUNT keys of the whole
+                // account, whatever it matched.
+                $walked += self::FLUSH_SCAN_COUNT;
+                if ( $walked >= $limit ) {
+                    return $this->redis_flush_everything();
+                }
+            }
+
+            return true;
+        } catch ( Exception $e ) {
+            return $this->redis_flush_everything();
+        }
+    }
+
+    /**
+     * Remove a batch of keys: UNLINK where the server has it (the memory is
+     * freed on a background thread), DEL otherwise.
+     */
+    private function delete_keys( array $keys ) {
+        if ( method_exists( $this->client, 'unlink' ) ) {
+            $removed = $this->client->unlink( $keys );
+            if ( $removed !== false ) {
+                return;
+            }
+        }
+        $this->client->del( $keys );
+    }
+
+    /** The whole instance: every site on the account. See flush(). */
+    private function redis_flush_everything() {
+        try {
+            // flushDB, not flushAll: the instance is configured with a single
+            // database, so they are equivalent today and flushDB stays correct
+            // if that ever changes.
+            return (bool) $this->client->flushDB();
+        } catch ( Exception $e ) {
+            return false;
+        }
     }
 
     /**

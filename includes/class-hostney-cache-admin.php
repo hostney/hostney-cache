@@ -101,6 +101,12 @@ class Hostney_Cache_Admin {
             return;
         }
 
+        // Every button here acts on the network's one drop-in: nothing to offer
+        // a subsite administrator (Hostney_Cache_Object_Cache::may_act_beyond_this_site).
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            return;
+        }
+
         $screen    = get_current_screen();
         $screen_id = $screen ? $screen->id : '';
         $own_page  = ( $screen_id === 'toplevel_page_hostney-cache' );
@@ -174,6 +180,10 @@ class Hostney_Cache_Admin {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_die( 'Unauthorized.', 403 );
+        }
+
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            wp_die( esc_html( Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ), 403 );
         }
 
         // Read from the file, never from the request: what is kept is the drop-in
@@ -408,6 +418,10 @@ class Hostney_Cache_Admin {
             wp_send_json_error( array( 'message' => 'Unauthorized.' ) );
         }
 
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            wp_send_json_error( array( 'message' => Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ) );
+        }
+
         $result = $this->object_cache->flush_site();
 
         if ( $result['success'] ) {
@@ -432,6 +446,10 @@ class Hostney_Cache_Admin {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_send_json_error( array( 'message' => 'Unauthorized.' ) );
+        }
+
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            wp_send_json_error( array( 'message' => Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ) );
         }
 
         if ( ! isset( $_POST['confirmed'] ) || $_POST['confirmed'] !== '1' ) {
@@ -469,6 +487,10 @@ class Hostney_Cache_Admin {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_send_json_error( array( 'message' => 'Unauthorized.' ) );
+        }
+
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            wp_send_json_error( array( 'message' => Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ) );
         }
 
         // Make sure this site is in the list it is about to render. Otherwise
@@ -596,6 +618,10 @@ class Hostney_Cache_Admin {
             wp_die( 'Unauthorized.', 403 );
         }
 
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            wp_die( esc_html( Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ), 403 );
+        }
+
         $force  = isset( $_POST['force'] ) && $_POST['force'] === '1';
         $result = $this->object_cache->dropin()->install(
             $force,
@@ -653,6 +679,10 @@ class Hostney_Cache_Admin {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_die( 'Unauthorized.', 403 );
+        }
+
+        if ( ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            wp_die( esc_html( Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ), 403 );
         }
 
         // ⚠ ORDER: BOTH OF THESE MUST HAPPEN BEFORE THE FILE GOES, in the sense

@@ -59,6 +59,9 @@ RELEASE_VERSION = re.compile(r"^\d{1,4}(?:\.\d{1,4}){1,3}$")
 META_MAX_BYTES = 4096
 # Never part of the zip (.gitattributes export-ignore).
 TOOLING = ("tools/", "RELEASING.md", ".gitattributes")
+# An @import or url() that reaches another host: an http(s) scheme or a
+# protocol-relative //. data: URIs (the inlined logo) do not match.
+REMOTE_CSS = re.compile(r"(?:@import|url\()\s*(?:url\(\s*)?['\"]?\s*(?:https?:)?//", re.IGNORECASE)
 
 HEADER_VERSION = re.compile(r"^\s*\*\s*Version:\s*(\S+)\s*$", re.MULTILINE)
 CONSTANT_VERSION = re.compile(r"define\(\s*'HOSTNEY_CACHE_VERSION'\s*,\s*'([^']*)'\s*\)")
@@ -287,6 +290,13 @@ def main():
         crlf = [n for n in names if not n.endswith("/") and b"\r\n" in archive.read(n)]
         if crlf:
             fail(f"CRLF line endings in the zip: {crlf}")
+        # The admin page loads nothing from another host (1.3.6: it loaded a web
+        # font from Google until then - every visit sent the admin's address
+        # there). A stylesheet naming one is refused.
+        remote = [n for n in names if n.endswith(".css")
+                  and REMOTE_CSS.search(archive.read(n).decode("utf-8", "replace"))]
+        if remote:
+            fail(f"a stylesheet loads from another host (@import / url() with a scheme or //): {remote}")
         zipped = versions(archive.read(f"{SLUG}/{SLUG}.php").decode("utf-8"),
                           archive.read(f"{SLUG}/readme.txt").decode("utf-8"))
         if zipped != (version, version, version):

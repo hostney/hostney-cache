@@ -235,6 +235,36 @@ class Hostney_Cache_Warmer {
      * @return array {success, message}
      */
     public function start( $purge = true ) {
+        // ⚠ ONE START AT A TIME (1.3.6). Two presses close together - two
+        // people, or a press beside the after-update cron - both found no run
+        // going, both cleared the cache and the later one's queue won. Harmless
+        // (the run_id guard stood the other down) but a cache cleared twice and
+        // a list collected twice. The second now waits for nothing: it is told.
+        if ( ! $this->take_start_lock() ) {
+            return array(
+                'success' => false,
+                'message' => 'A warm-up is being started already.',
+            );
+        }
+
+        try {
+            return $this->start_locked( $purge );
+        } finally {
+            $this->release_start_lock();
+        }
+    }
+
+    /**
+     * The body of start(), under its lock.
+     *
+     * @param bool $purge
+     * @return array {success, message}
+     */
+    private function start_locked( $purge ) {
+        // Fresh from the database: a start that finished a moment ago may not
+        // be in this request's copy yet.
+        $this->forget_cached_run();
+
         if ( $this->is_running() ) {
             return array(
                 'success' => false,
@@ -248,7 +278,7 @@ class Hostney_Cache_Warmer {
         wp_clear_scheduled_hook( self::CRON_HOOK );
 
         if ( $purge ) {
-            $purged = $this->purger->purge_all();
+            $purged = $this->purger->purge_all( 'pre-fetch' );
             if ( empty( $purged['success'] ) ) {
                 return array(
                     'success' => false,
@@ -445,6 +475,12 @@ class Hostney_Cache_Warmer {
     public function kick_cron() {
         $this->forget_cached_run();
         if ( ! $this->is_running() || ! wp_next_scheduled( self::CRON_HOOK ) ) {
+            return;
+        }
+
+        // No address of its own known here: an empty Host would reach the
+        // server's default site, never this one. Take no cron lock for it.
+        if ( (string) $this->purger->get_domain() === '' ) {
             return;
         }
 
@@ -751,6 +787,45 @@ class Hostney_Cache_Warmer {
         return 'hostney_warm_' . substr( wp_hash( 'hostney_cache_warm_lock|' . get_current_blog_id() ), 0, 32 );
     }
 
+    /** @var bool Whether this request holds the start lock (start()). */
+    private $start_lock_held = false;
+
+    /**
+     * Take start()'s lock without waiting. The same kind of lock as the run's
+     * (acquire_lock()), under its own name: a batch warming pages must not stop
+     * a Stop-and-start, and a start must not wait for a batch.
+     *
+     * @return bool
+     */
+    private function take_start_lock() {
+        global $wpdb;
+
+        $got = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $this->start_lock_name() ) );
+        if ( null === $got ) {
+            // No named locks on this database: go ahead, as acquire_lock() does.
+            return true;
+        }
+
+        $this->start_lock_held = ( '1' === (string) $got );
+        return $this->start_lock_held;
+    }
+
+    private function release_start_lock() {
+        global $wpdb;
+
+        if ( ! $this->start_lock_held ) {
+            return;
+        }
+        $this->start_lock_held = false;
+
+        $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $this->start_lock_name() ) );
+    }
+
+    /** Keyed on the site's secret salt, like lock_name() - see there. */
+    private function start_lock_name() {
+        return 'hostney_warmstart_' . substr( wp_hash( 'hostney_cache_warm_start_lock|' . get_current_blog_id() ), 0, 32 );
+    }
+
     /**
      * Is the run a batch started on still the one in progress? Read from the
      * database, never from this request's copy.
@@ -909,7 +984,12 @@ class Hostney_Cache_Warmer {
          */
         $urls = apply_filters( 'hostney_cache_warm_urls', $urls );
 
-        $home = home_url();
+        // ⚠ THE HOME ADDRESS WITH ITS SLASH (1.3.6). A bare "starts with the
+        // home URL" also let https://example.com.evil.tld/ through for
+        // https://example.com. fetch() sends only the PATH to this server, so
+        // nothing left the box - but a list that says "this site's pages" must
+        // be exactly that, before anything ever reads more than the path.
+        $home = untrailingslashit( home_url() );
         $keep = array();
         foreach ( $urls as $url ) {
             if ( ! is_string( $url ) || $url === '' ) {
@@ -917,7 +997,7 @@ class Hostney_Cache_Warmer {
             }
             // Off-site URLs would warm somebody else's cache, and a query
             // string bypasses ours.
-            if ( strpos( $url, $home ) !== 0 ) {
+            if ( $url !== $home && strpos( $url, $home . '/' ) !== 0 ) {
                 continue;
             }
             if ( strpos( $url, '?' ) !== false ) {

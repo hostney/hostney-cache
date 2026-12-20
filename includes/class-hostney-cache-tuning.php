@@ -69,7 +69,9 @@ class Hostney_Cache_Tuning {
         }
 
         if ( $mode === 'minimal' ) {
-            add_action( 'init', array( $this, 'maybe_deregister_heartbeat' ), 1 );
+            add_filter( 'wp_auth_check_load', array( $this, 'auth_check_only_where_needed' ) );
+            add_action( 'admin_enqueue_scripts', array( $this, 'dequeue_heartbeat' ), PHP_INT_MAX );
+            add_action( 'wp_enqueue_scripts', array( $this, 'dequeue_heartbeat' ), PHP_INT_MAX );
             // Still slow it down wherever it survives, rather than leaving the
             // editor on the 15s default while claiming to be minimal.
             add_filter( 'heartbeat_settings', array( $this, 'slow_heartbeat' ) );
@@ -82,24 +84,59 @@ class Hostney_Cache_Tuning {
     }
 
     /**
-     * Drop Heartbeat entirely, except where it does real work.
+     * The screens where "minimal" leaves Heartbeat exactly as WordPress has it.
      *
-     * ⚠⚠ NEVER ON THE POST EDITOR. Heartbeat is what drives autosave and post
+     * ⚠⚠ NEVER THE POST EDITOR. Heartbeat is what drives autosave and post
      * locking. Killing it there means two people editing the same post get no
      * "someone else is editing this" warning and silently overwrite each other,
      * and a browser crash loses everything since the last manual save. That is
      * data loss traded for a request every two minutes, which is not a trade
      * anybody would make knowingly - so the toggle cannot offer it.
+     * ⚠⚠ NOR THE CUSTOMIZER, for the same reason: its changeset locking and
+     * autosave run on Heartbeat (customize.php enqueues it itself).
      */
-    public function maybe_deregister_heartbeat() {
+    const HEARTBEAT_SCREENS = array( 'post.php', 'post-new.php', 'customize.php' );
+
+    /** Is this request one of HEARTBEAT_SCREENS? */
+    private function on_heartbeat_screen() {
         global $pagenow;
 
-        $editor_screens = array( 'post.php', 'post-new.php' );
-        if ( is_admin() && isset( $pagenow ) && in_array( $pagenow, $editor_screens, true ) ) {
+        return is_admin() && isset( $pagenow ) && in_array( $pagenow, self::HEARTBEAT_SCREENS, true );
+    }
+
+    /**
+     * Take Heartbeat off this page's queue - unless something still needs it.
+     *
+     * ⚠⚠ DEQUEUE, NEVER DEREGISTER (1.3.6). Until then "minimal" deregistered the
+     * script on every request, and WordPress SKIPS every script whose dependency
+     * is not registered: everything built on Heartbeat vanished with it -
+     * another plugin's live features, and the Customizer's changeset locking.
+     * A dequeued Heartbeat comes back as the dependency of any script that
+     * names it, which is what "Only where it is needed" promises.
+     *
+     * Runs last on admin_enqueue_scripts / wp_enqueue_scripts, so it also takes
+     * the post list's own (edit.php enqueues it before the header, for the
+     * "someone is editing this" icons in the list - opening that post still
+     * shows the lock). Something enqueueing it later, by itself, keeps it.
+     */
+    public function dequeue_heartbeat() {
+        if ( $this->on_heartbeat_screen() ) {
             return;
         }
 
-        wp_deregister_script( 'heartbeat' );
+        wp_dequeue_script( 'heartbeat' );
+    }
+
+    /**
+     * WordPress's "your session has expired, log in again" dialog (wp-auth-check)
+     * rides on Heartbeat, on every admin screen - it alone would bring Heartbeat
+     * back everywhere. Off the HEARTBEAT_SCREENS it is switched off instead: an
+     * expired session is noticed at the next click there, rather than in a
+     * dialog. In the editor and the Customizer, where unsaved work is at stake,
+     * the dialog stays.
+     */
+    public function auth_check_only_where_needed( $show ) {
+        return $this->on_heartbeat_screen() ? $show : false;
     }
 
     /* ── Front-end dequeues ───────────────────────────────────────────── */

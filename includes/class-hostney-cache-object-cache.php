@@ -49,6 +49,40 @@ class Hostney_Cache_Object_Cache {
         return $this->dropin;
     }
 
+    /** What a refused request is told - one sentence for every door. */
+    const NETWORK_ONLY_MESSAGE = 'On a multisite network only a network administrator can change the object cache: it is shared by every site of the network.';
+
+    /**
+     * May this request do what reaches past one site of a network: install,
+     * replace or remove wp-content/object-cache.php, clear the cache of the
+     * whole install or of the account, list what every site of the account
+     * holds?
+     *
+     * ⚠⚠ ON MULTISITE, ONLY A NETWORK ADMINISTRATOR (1.3.6). Every handler asked
+     * for manage_options alone, which every SUBSITE administrator holds - while
+     * the drop-in is one file for the whole network, the install's keys are
+     * every subsite's, and the account's are every other site's too. A subsite
+     * administrator could take object caching away from the whole network
+     * (deactivating the plugin on their site removed the drop-in) or clear it.
+     *
+     * A single site: true - each caller's own manage_options check is the rule
+     * there. WP-CLI with no user acts for the site owner: the platform installs
+     * and activates this plugin that way.
+     *
+     * @return bool
+     */
+    public static function may_act_beyond_this_site() {
+        if ( ! is_multisite() ) {
+            return true;
+        }
+
+        if ( defined( 'WP_CLI' ) && WP_CLI && 0 === get_current_user_id() ) {
+            return true;
+        }
+
+        return current_user_can( 'manage_network_options' );
+    }
+
     /** @return Hostney_Cache_Backend[] */
     public function backends() {
         return $this->backends;

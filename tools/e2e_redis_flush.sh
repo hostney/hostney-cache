@@ -2,6 +2,8 @@
 # `wp hostney-cache flush-site` against a REAL Redis (1.3.3): this site's keys
 # go, a neighbour's keys on the same account Redis stay. The platform's update
 # worker runs it after every update run, so this is the path that matters.
+# Since 1.3.6 also: wp_cache_incr / decr on what wp_cache_set / add wrote, under
+# parallel processes too, and wp_cache_flush() clearing this install's keys only.
 #
 # The WordPress images have no phpredis, so this builds a WP-CLI image with it
 # (and a user for uid 33: the drop-in finds the account's socket by the name
@@ -115,6 +117,22 @@ e2e_debug_canary "$NAME-wp"; check $? "the debug log records PHP messages (canar
 PREFIX=$(wpcli eval 'echo $GLOBALS["wp_object_cache"]->hostney_key_prefix();')
 [ -n "$PREFIX" ]; check $? "the site has its key prefix ($PREFIX)"
 
+# Counters (1.3.6). Every value the drop-in writes is PHP-serialized, and until
+# then incr / decr ran Redis's INCRBY on it, which refuses those bytes: on Redis
+# no counter written by wp_cache_set / wp_cache_add ever counted.
+[ "$(wpcli eval 'wp_cache_set( "hny_c1", 5, "e2e" ); var_export( wp_cache_incr( "hny_c1", 1, "e2e" ) );')" = 6 ]; check $? "incr on what wp_cache_set wrote: 6"
+[ "$(wpcli eval 'var_export( wp_cache_get( "hny_c1", "e2e" ) );')" = 6 ]; check $? "... and the next request reads the int 6 back"
+[ "$(wpcli eval 'wp_cache_delete( "hny_c2", "e2e" ); wp_cache_add( "hny_c2", 0, "e2e" ); var_export( wp_cache_incr( "hny_c2", 1, "e2e" ) );')" = 1 ]; check $? "incr on what wp_cache_add wrote: 1"
+[ "$(wpcli eval 'wp_cache_set( "hny_c3", 2, "e2e" ); var_export( wp_cache_decr( "hny_c3", 5, "e2e" ) );')" = 0 ]; check $? "decr below zero stops at 0"
+[ "$(wpcli eval 'wp_cache_delete( "hny_c4", "e2e" ); var_export( wp_cache_incr( "hny_c4", 1, "e2e" ) );')" = false ]; check $? "incr on a missing key: false"
+wpcli eval 'wp_cache_set( "hny_c5", 1, "e2e", 300 ); wp_cache_incr( "hny_c5", 1, "e2e" );' >/dev/null
+ttl=$(rcli PTTL "${PREFIX}1:e2e:hny_c5")
+[ "${ttl:-0}" -gt 250000 ]; check $? "a counter keeps its expiry when it changes (pttl $ttl)"
+wpcli eval 'wp_cache_set( "hny_hot", 0, "e2e" );' >/dev/null
+for _ in 1 2 3 4; do wpcli eval 'for ( $i = 0; $i < 50; $i++ ) { wp_cache_incr( "hny_hot", 1, "e2e" ); }' >/dev/null & done
+wait
+[ "$(wpcli eval 'var_export( wp_cache_get( "hny_hot", "e2e" ) );')" = 200 ]; check $? "four processes x 50 increments of one counter: 200, none lost"
+
 wpcli cache set hny_probe 42 e2e >/dev/null
 rcli SET "deadbeefcafe0000:e2e:neighbour" keep >/dev/null
 [ "$(wpcli cache get hny_probe e2e)" = 42 ] && [ "$(rcli --scan --pattern "${PREFIX}*" | wc -l)" -gt 0 ]; check $? "a value of this site is in Redis under its prefix"
@@ -124,10 +142,24 @@ wpw hostney-cache flush-site >"$OUT"; rc=$?
 ! wpcli cache get hny_probe e2e >/dev/null 2>&1; check $? "this site's value is gone"
 [ "$(rcli GET "deadbeefcafe0000:e2e:neighbour")" = keep ]; check $? "a neighbour's key on the same Redis is untouched"
 
-# What the worker falls back to without 1.3.3: the whole account.
+# wp_cache_flush() - wp cache flush, WordPress's own database upgrade, many a
+# plugin's settings save - is this install's keys only since 1.3.6. It emptied
+# every site on the account's Redis until then.
+# (Not "no key under the prefix afterwards": the flushing process itself writes
+# alloptions and the cron lock back before it ends. A key planted straight into
+# Redis under the prefix shows the walk reached what WordPress never wrote.)
 wpcli cache set hny_probe 43 e2e >/dev/null
+rcli SET "${PREFIX}1:e2e:hny_planted" x >/dev/null
+rcli HSET hostney:cache:sites "$PREFIX" e2e >/dev/null
 wpcli cache flush >/dev/null
-[ -z "$(rcli GET "deadbeefcafe0000:e2e:neighbour")" ]; check $? "(for contrast) wp cache flush through the drop-in empties the neighbour too"
+! wpcli cache get hny_probe e2e >/dev/null 2>&1 && [ -z "$(rcli GET "${PREFIX}1:e2e:hny_planted")" ]; check $? "wp cache flush: this site's keys are gone (one planted straight into Redis too)"
+[ "$(rcli GET "deadbeefcafe0000:e2e:neighbour")" = keep ]; check $? "wp cache flush: a neighbour's key on the same Redis stays"
+[ "$(rcli HEXISTS hostney:cache:sites "$PREFIX")" = 1 ]; check $? "wp cache flush: the account's site registry stays"
+# A walk that cannot finish within its limit empties the whole instance -
+# never leaves keys of this site behind (they could be stale).
+wpcli cache set hny_probe 44 e2e >/dev/null
+wpcli --exec="define( 'HOSTNEY_CACHE_FLUSH_SCAN_LIMIT', 1 );" cache flush >/dev/null
+! wpcli cache get hny_probe e2e >/dev/null 2>&1 && [ -z "$(rcli GET "deadbeefcafe0000:e2e:neighbour")" ]; check $? "a flush that cannot finish its walk: the whole instance, nothing of this site left"
 
 log=$(e2e_plugin_messages "$NAME-wp" "$ERRS")
 [ -z "$log" ]; check $? "no PHP warning, notice or error from the plugin"

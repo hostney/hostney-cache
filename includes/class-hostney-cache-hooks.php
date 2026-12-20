@@ -54,8 +54,15 @@ class Hostney_Cache_Hooks {
         // Post status transitions (publish, update, trash, untrash)
         add_action( 'transition_post_status', array( $this, 'on_post_status_change' ), 10, 3 );
 
-        // Permanent deletion
-        add_action( 'delete_post', array( $this, 'on_delete_post' ), 10, 1 );
+        // Permanent deletion.
+        //
+        // ⚠ before_delete_post, NOT delete_post (1.3.6). wp_delete_post() takes
+        // the post's categories and tags away BETWEEN the two, so by delete_post
+        // queue_post_purge() found no terms and the category / tag archives went
+        // on listing a post that no longer exists. A post that went through the
+        // Trash had them purged on the way in; one deleted straight away (a
+        // force-delete, WP-CLI's --force) did not.
+        add_action( 'before_delete_post', array( $this, 'on_delete_post' ), 10, 1 );
 
         // Taxonomy changes
         add_action( 'edited_term', array( $this, 'on_term_change' ), 10, 3 );
@@ -156,7 +163,7 @@ class Hostney_Cache_Hooks {
     }
 
     /**
-     * Handle permanent post deletion
+     * Handle permanent post deletion (before_delete_post - see the constructor).
      */
     public function on_delete_post( $post_id ) {
         if ( wp_is_post_revision( $post_id ) ) {

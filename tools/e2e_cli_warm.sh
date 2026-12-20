@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 1.3.3 end to end: `wp hostney-cache flush-site` / `warm`, the purge on updates
 # and plugin switches, the pre-fetch after updates, and purges from WP-CLI going
-# over https. A real WordPress + WP-CLI running this working copy; the rig
+# over https; since 1.3.6 the Activity log of purges somebody asked for, the
+# delete purge's category archive, the pre-fetch list's host and its start
+# lock. A real WordPress + WP-CLI running this working copy; the rig
 # (tools/e2e/hostney-e2e-rig.php) plays this server's nginx for 127.0.0.1.
 #
 # Run by hand before a release - it needs Docker. Everything it starts is
@@ -177,6 +179,45 @@ st=$(wpcli eval '$s = get_option( Hostney_Cache_Warmer::STATE_OPTION ); echo is_
 [[ "$st" == running* ]] && rig_log | grep -qF 'hostney-cache-purge'; check $? "the asked-for pre-fetch purges and starts a run ($st)"
 wpw hostney-cache warm --no-purge --seconds=60 >"$OUT"
 [ "$(field status)" = done ] && [ "$(field done)" = "$(field total)" ]; check $? "warm restarts a run already in progress from a fresh list"
+
+# --- 1.3.6: a purge somebody asked for reaches the Activity log too ---
+log_first() { wpcli eval '$l = get_option( "hostney_cache_log", array() ); echo isset( $l[0] ) ? $l[0]["action"] . "/" . ( $l[0]["source"] ?? "" ) . "/" . ( $l[0]["success"] ? "ok" : "failed" ) : "none";'; }
+wpcli option delete hostney_cache_log >/dev/null 2>&1
+wpcli eval '( new Hostney_Cache_Purger() )->purge_all();' >/dev/null
+[ "$(log_first)" = "clear/manual/ok" ]; check $? "Purge all (button, admin bar) is logged as manual ($(log_first))"
+pid=$(wpcli post list --post_type=post --field=ID --posts_per_page=1)
+wpcli eval "( new Hostney_Cache_Purger() )->purge_post( $pid );" >/dev/null
+first=$(log_first)
+[[ "$first" == purge_*/manual/ok ]]; check $? "a page's Purge button is logged as manual ($first)"
+wpcli eval '$w = new Hostney_Cache_Warmer( new Hostney_Cache_Purger() ); $w->start(); $w->stop();' >/dev/null
+[ "$(wpcli eval 'foreach ( (array) get_option( "hostney_cache_log", array() ) as $e ) { if ( ( $e["source"] ?? "" ) === "pre-fetch" ) { echo "yes"; break; } }')" = yes ]; check $? "Flush and pre-fetch's purge is logged as pre-fetch"
+
+# --- 1.3.6: a post deleted for good, skipping the Trash, still clears its category archive ---
+cat_id=$(wpcli term create category "HNY Cat" --slug=hny-cat --porcelain)
+del_id=$(wpcli post create --post_title="Doomed" --post_status=publish --post_category="$cat_id" --porcelain)
+rig_reset
+wpcli post delete "$del_id" --force >/dev/null
+rig_log | grep -F 'hostney-cache-purge' | grep -F 'purge_prefix' | grep -qF 'hny-cat'; check $? "a force-deleted post purges its category archive (before_delete_post)"
+
+# --- 1.3.6: the pre-fetch list is this site's pages, exactly ---
+lists=$(wpcli eval 'add_filter( "hostney_cache_warm_urls", function ( $u ) { $u[] = home_url() . ".evil.tld/x/"; $u[] = home_url( "/hny-kept/" ); return $u; } ); $l = ( new Hostney_Cache_Warmer( new Hostney_Cache_Purger() ) )->collect_urls(); echo ( in_array( home_url( "/hny-kept/" ), $l, true ) ? "kept" : "dropped" ) . "/" . ( in_array( home_url() . ".evil.tld/x/", $l, true ) ? "kept" : "dropped" );')
+[ "$lists" = kept/dropped ]; check $? "the pre-fetch list keeps this site's page and drops a look-alike host ($lists)"
+
+# --- 1.3.6: one start at a time ---
+starts=$(wpcli eval '
+$w = new Hostney_Cache_Warmer( new Hostney_Cache_Purger() );
+$w->stop();
+$m = new ReflectionMethod( $w, "start_lock_name" );
+$m->setAccessible( true );
+$lock  = $m->invoke( $w );
+$other = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+$other->get_var( $other->prepare( "SELECT GET_LOCK(%s, 0)", $lock ) );
+$held = $w->start( false );
+$other->get_var( $other->prepare( "SELECT RELEASE_LOCK(%s)", $lock ) );
+$free = $w->start( false );
+$w->stop();
+echo ( $held["success"] ? "started" : $held["message"] ) . "|" . ( $free["success"] ? "started" : $free["message"] );')
+[ "$starts" = "A warm-up is being started already.|started" ]; check $? "a start while another start holds the lock is refused; once it is free, it starts ($starts)"
 
 # --- deactivation ---
 curl -s -o /dev/null "$URL/?hny_rig_fire=update"

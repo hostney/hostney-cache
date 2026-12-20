@@ -24,7 +24,11 @@
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
+/* ⚠ NO WEB FONT, AND NOTHING FROM ANOTHER HOST (1.3.6). This page loaded IBM
+   Plex Sans from Google Fonts until then: every visit sent the admin's address
+   to Google, waited on it, and fell back anyway behind a strict CSP or offline.
+   wp-admin's own system font stack instead - the page reads like the rest of
+   wp-admin. tools/build_release.py refuses a stylesheet that names another host. */
 
 #hostney-cache-container,
 .hostney-page-heading,
@@ -54,7 +58,7 @@
 .hostney-modal-backdrop,
 .hostney-modal-backdrop * {
     box-sizing: border-box;
-    font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen-Sans, Ubuntu, Cantarell, 'Helvetica Neue', sans-serif;
 }
 
 /* ─── Page heading: logo lockup ─────────────────────────────────────────── */
@@ -79,7 +83,7 @@
 }
 
 .hostney-page-heading h1 {
-    font-family: 'IBM Plex Sans', sans-serif !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen-Sans, Ubuntu, Cantarell, 'Helvetica Neue', sans-serif !important;
     font-size: 17px !important;
     font-weight: 400 !important;
     color: var(--hny-ink);

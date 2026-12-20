@@ -4,7 +4,7 @@ Tags: cache, nginx, redis, memcached, performance
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.5
+Stable tag: 1.3.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,6 +55,17 @@ After an update the cache is cleared, because a page cached before it can point 
 Both print one line of JSON.
 
 == Changelog ==
+
+= 1.3.6 =
+* Fix: with Redis, counting in the object cache never worked: wp_cache_incr() and wp_cache_decr() answered false for every value saved with wp_cache_set() or wp_cache_add(). They now count as in WordPress itself, keep the value's expiry, and stay correct when many requests count at once
+* Fix: with Redis, clearing the object cache from WordPress (wp_cache_flush(), which WordPress runs on every database update and many plugins run on a settings save) cleared every site on your account. It now clears only this site's entries. If it cannot finish that quickly, it still clears everything, as before, so nothing stale is left
+* Fix: "Purge cache", the purge on a single page and Flush and pre-fetch are now listed under Recent activity. Only automatic purges were listed before
+* Fix: deleting a post permanently, without the Trash first, now also clears its category and tag pages
+* Fix: "Background activity: Only where it is needed" switched off every script that needs WordPress's background activity, including other plugins' features and the Customizer's protection against two people editing at once. It now keeps it wherever something needs it, in the post editor and in the Customizer. Elsewhere an expired login shows at your next click instead of in a pop-up
+* Fix: on a multisite network, only a network administrator can now install, replace or remove the object cache drop-in, clear the object cache, or list what the account's cache holds. These change every site of the network, and a site administrator could do them. Switching the plugin off on one site no longer removes the network's drop-in
+* The object cache drop-in is now replaced in one step when it updates, so a page loading at that moment never reads a half-written file
+* The plugin page no longer loads a font from Google. It uses the same fonts as the rest of your WordPress admin
+* Flush and pre-fetch: only one start at a time, and it only fetches this site's own addresses
 
 = 1.3.5 =
 * Fix: launching a WooCommerce store (WooCommerce > Home, "Launch your store") now clears the page cache. Launching changes only a setting, so pages cached while the store was coming soon could keep showing the coming soon page to visitors after the launch. Putting a store back into Coming soon clears it too

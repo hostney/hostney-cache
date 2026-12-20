@@ -30,11 +30,12 @@ The plugin communicates with nginx through a local endpoint (`/.well-known/hostn
 
 The plugin relies on nginx-level access control rather than application-level authentication:
 
-- **IP restriction** — the purge endpoint only accepts requests from `127.0.0.1`, `::1`, `10.0.0.0/8`, and `172.16.0.0/12`. External requests get a 403 before any code runs.
+- **IP restriction** — the purge endpoint only accepts requests from the server itself (`127.0.0.1`, `::1`; the plugin's PHP runs on the host network). External requests get a 403 before any code runs. A server on a Hostney CLI from before 2026-12-20 also accepts the private ranges `10.0.0.0/8` and `172.16.0.0/12`.
 - **Domain validation** — the Lua module validates that URLs in purge requests match the requesting domain (`ngx.var.host`), preventing cross-site cache poisoning.
 - **FQDN from nginx** — the domain is determined by nginx's `$host` variable, not by PHP. A compromised WordPress site cannot purge another site's cache.
 - **Rate limiting** — the endpoint shares nginx's `limit_req` zone to prevent abuse.
 - **WordPress capability checks** — manual purge actions (admin page, admin bar, meta box) require `manage_options` capability and valid nonce verification.
+- **Multisite** — what reaches past one site of a network (installing, replacing or removing the object cache drop-in, clearing the object cache, the account keyspace) needs a network administrator (`manage_network_options`). Switching the plugin off on one site leaves the network's drop-in in place.
 
 ## What triggers a purge
 
@@ -55,7 +56,7 @@ The plugin adds a top-level "Hostney Cache" menu in the WordPress admin sidebar 
 
 - **Status card** — shows detected domain, whether page caching and the purge endpoint are available, and auto-purge status
 - **Purge card** — manual "Purge all cache" button with success/error feedback
-- **Activity log** — last 20 purge operations with timestamp, action type, URLs affected, and result
+- **Activity log** — last 20 purge operations with timestamp, action type (with "manual" or "pre-fetch" when somebody asked for it), URLs affected, and result
 
 ## Architecture
 
@@ -97,7 +98,7 @@ hostney-cache/
 │   └── class-hostney-cache-admin.php        # Admin page, meta box, AJAX handlers
 └── admin/
     ├── views/cache-page.php                 # Admin page template
-    ├── css/cache.css                        # Admin styles (IBM Plex Sans, Hostney design tokens)
+    ├── css/cache.css                        # Admin styles (wp-admin's system fonts - nothing from another host - Hostney design tokens)
     └── js/cache.js                          # AJAX handlers for purge buttons
 ```
 

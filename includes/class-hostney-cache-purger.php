@@ -251,15 +251,24 @@ class Hostney_Cache_Purger {
 
     /**
      * Immediately purge all cache (for manual purge actions)
+     *
+     * ⚠ LOGGED, LIKE EVERY PURGE (1.3.6). Only the purges queued for the end of
+     * a request (post saves, updates) used to reach the Activity log - so the
+     * one most worth seeing there, somebody clearing the whole cache, never did.
+     *
+     * @param string $source who asked: 'manual' (a button, the admin bar) or
+     *                       'pre-fetch' (Flush and pre-fetch clears first)
      */
-    public function purge_all() {
-        return $this->send_purge_request( array( 'action' => 'clear' ) );
+    public function purge_all( $source = 'manual' ) {
+        $result = $this->send_purge_request( array( 'action' => 'clear' ) );
+        $this->log_purge( 'clear', array( '*' ), $result, $source );
+        return $result;
     }
 
     /**
      * Immediately purge a specific post's URLs (for editor meta box)
      */
-    public function purge_post( $post_id ) {
+    public function purge_post( $post_id, $source = 'manual' ) {
         // Temporarily collect URLs, then send immediately
         // Save and restore all static state to avoid side effects
         $saved_urls = self::$urls_to_purge;
@@ -288,6 +297,7 @@ class Hostney_Cache_Purger {
                 'action' => 'purge_urls',
                 'urls'   => array_values( $urls ),
             ) );
+            $this->log_purge( 'purge_urls', array_values( $urls ), $result, $source );
             $results[] = $result;
         }
 
@@ -297,6 +307,7 @@ class Hostney_Cache_Purger {
                 'action' => 'purge_prefix',
                 'prefix' => $prefix,
             ) );
+            $this->log_purge( 'purge_prefix', array( $prefix ), $result, $source );
             $results[] = $result;
         }
 
@@ -470,8 +481,11 @@ class Hostney_Cache_Purger {
 
     /**
      * Log a purge action to wp_options
+     *
+     * @param string $source '' for the automatic purges (a save, an update),
+     *                       otherwise who asked - shown beside the action
      */
-    private function log_purge( $action, $urls, $result ) {
+    private function log_purge( $action, $urls, $result, $source = '' ) {
         $log = get_option( 'hostney_cache_log', array() );
         if ( ! is_array( $log ) ) {
             $log = array();
@@ -480,6 +494,7 @@ class Hostney_Cache_Purger {
         array_unshift( $log, array(
             'time'    => current_time( 'mysql' ),
             'action'  => $action,
+            'source'  => sanitize_key( $source ),
             'urls'    => array_slice( $urls, 0, 5 ), // Keep first 5 for display
             'count'   => count( $urls ),
             'success' => $result['success'],

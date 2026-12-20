@@ -49,6 +49,12 @@ $hostney_oc_dropin_ours = in_array( $hostney_oc_dropin, array( 'installed', 'out
 $hostney_oc_label       = $hostney_oc_installable ? $hostney_oc_installable->get_label() : 'Object cache';
 $hostney_oc_socket      = $hostney_oc_installable ? $hostney_oc_installable->get_socket_path() : '';
 
+// ⚠ ON A MULTISITE NETWORK THE OBJECT CACHE CONTROLS ARE A NETWORK
+// ADMINISTRATOR'S (1.3.6): the drop-in is one file for every site of the
+// network, and a flush reaches all of them. The handlers refuse anyone else;
+// this only stops offering a subsite administrator buttons that would refuse.
+$hostney_oc_may_change  = Hostney_Cache_Object_Cache::may_act_beyond_this_site();
+
 // ── Account keyspace ────────────────────────────────────────────────────────
 // There is ONE Redis (or Memcached) per ACCOUNT, not per site, so the flush
 // buttons below are the difference between clearing your own cache and clearing
@@ -426,6 +432,9 @@ $hostney_notice_msg  = isset( $_GET['hostney-message'] ) ? sanitize_text_field( 
                     </p>
                 <?php endif; ?>
 
+                <?php if ( ! $hostney_oc_may_change ) : ?>
+                    <p class="hostney-muted"><?php echo esc_html( Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ); ?></p>
+                <?php else : ?>
                 <div class="hostney-btn-group">
                     <?php if ( $hostney_oc_scoped ) : ?>
                         <button id="hostney-object-cache-flush-btn" class="hostney-btn hostney-btn-primary">Flush this site</button>
@@ -495,6 +504,7 @@ $hostney_notice_msg  = isset( $_GET['hostney-message'] ) ? sanitize_text_field( 
                         </form>
                     <?php endif; ?>
                 </div>
+                <?php endif; ?>
 
             <?php elseif ( $hostney_oc_installable ) : ?>
                 <span class="hostney-status-badge hostney-status-badge-warn">Not connected</span>
@@ -548,8 +558,12 @@ $hostney_notice_msg  = isset( $_GET['hostney-message'] ) ? sanitize_text_field( 
                     This reads every key in the instance, so run it when you need it rather than repeatedly.
                 </p>
 
-                <button id="hostney-keyspace-scan-btn" class="hostney-btn hostney-btn-outline-neutral">Scan keyspace</button>
-                <div id="hostney-keyspace-result" class="hostney-keyspace-result" style="display: none;"></div>
+                <?php if ( $hostney_oc_may_change ) : ?>
+                    <button id="hostney-keyspace-scan-btn" class="hostney-btn hostney-btn-outline-neutral">Scan keyspace</button>
+                    <div id="hostney-keyspace-result" class="hostney-keyspace-result" style="display: none;"></div>
+                <?php else : ?>
+                    <p class="hostney-muted"><?php echo esc_html( Hostney_Cache_Object_Cache::NETWORK_ONLY_MESSAGE ); ?></p>
+                <?php endif; ?>
             <?php else : ?>
                 <p>
                     Your account has one <?php echo esc_html( $hostney_oc_label ); ?> instance shared by every site on it.
@@ -592,7 +606,9 @@ $hostney_notice_msg  = isset( $_GET['hostney-message'] ) ? sanitize_text_field( 
                         </select>
                         <p class="hostney-muted">
                             An open admin tab checks in with the server every 15 seconds by default.
-                            The post editor always keeps it, so autosave and edit locking keep working.
+                            The post editor and the Customizer always keep it, so autosave and edit locking keep working.
+                            "Only where it is needed" also keeps it for anything another plugin builds on it; elsewhere an
+                            expired login shows at your next click instead of in a pop-up.
                         </p>
                     </td>
                 </tr>
@@ -730,7 +746,13 @@ $hostney_notice_msg  = isset( $_GET['hostney-message'] ) ? sanitize_text_field( 
                         <?php foreach ( $hostney_cache_log as $hostney_cache_entry ) : ?>
                             <tr>
                                 <td><?php echo esc_html( $hostney_cache_entry['time'] ); ?></td>
-                                <td><?php echo esc_html( $hostney_cache_entry['action'] ); ?></td>
+                                <td>
+                                    <?php echo esc_html( $hostney_cache_entry['action'] ); ?>
+                                    <?php if ( ! empty( $hostney_cache_entry['source'] ) ) : ?>
+                                        <?php // Who asked: a button or the admin bar ("manual"), or Flush and pre-fetch. The automatic purges carry none. ?>
+                                        <span class="hostney-muted">(<?php echo esc_html( $hostney_cache_entry['source'] ); ?>)</span>
+                                    <?php endif; ?>
+                                </td>
                                 <td>
                                     <?php
                                     $hostney_cache_count = $hostney_cache_entry['count'] ?? count( $hostney_cache_entry['urls'] ?? array() );
