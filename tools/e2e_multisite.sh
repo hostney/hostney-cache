@@ -117,7 +117,10 @@ e2e_debug_canary "$NAME-wp"; check $? "the debug log records PHP messages (canar
 [ "$(wpcli eval 'echo is_multisite() ? "network" : "single";' --url="$SITE")" = network ]; check $? "a multisite network, with a subsite administrator who is not a network administrator"
 
 # --- network activation (WP-CLI, no user = the platform) installs the drop-in ---
-wpcli plugin activate hostney-cache --network --url="$SITE" >/dev/null
+out=$(wpcli plugin activate hostney-cache --network --url="$SITE" 2>&1)
+# Without the plugin active nothing below means anything (a busy Docker once
+# failed this step and every later check failed for that reason alone).
+wpcli plugin is-active hostney-cache --network --url="$SITE" || { echo "hostney-cache did not activate network-wide: $out"; exit 1; }
 dropin_ours; check $? "network activation installs the drop-in (control)"
 
 login sub subadmin
