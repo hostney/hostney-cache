@@ -775,8 +775,13 @@ LUA;
 
     /**
      * wp_cache_incr() / wp_cache_decr(), on WordPress's own rules
-     * (WP_Object_Cache::incr in core): a key that does not exist answers false;
-     * a value that is not a number counts as 0; the result never goes below 0.
+     * (WP_Object_Cache::incr / decr in core): a key that does not exist answers
+     * false; a key that exists holding something that is not a number (null,
+     * false, a word, an array) is set to 0 and THEN counted - it answers 1 for
+     * +1, never false; a float keeps its fraction (1.5 + 1 = 2.5) - core never
+     * casts the stored value, only the offset; the result never goes below 0.
+     * Checked case by case against core 7.2's own class (Redis, the no-engine
+     * fallback, and a fresh client reading the stored value back): identical.
      *
      * @param string $key
      * @param int    $offset positive to count up, negative to count down
