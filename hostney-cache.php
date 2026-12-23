@@ -3,7 +3,7 @@
  * Plugin Name: Hostney Cache
  * Plugin URI: https://www.hostney.com
  * Description: Automatic nginx page cache and Redis or Memcached object cache management for Hostney hosting.
- * Version: 1.3.6
+ * Version: 1.3.7
  * Author: Hostney
  * Author URI: https://www.hostney.com
  * License: GPL v2 or later
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'HOSTNEY_CACHE_VERSION', '1.3.6' );
+define( 'HOSTNEY_CACHE_VERSION', '1.3.7' );
 define( 'HOSTNEY_CACHE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'HOSTNEY_CACHE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 
@@ -152,7 +152,7 @@ class Hostney_Cache {
             wp_die( 'Hostney Cache requires PHP 7.4 or later.' );
         }
 
-        // Install the drop-in if the slot is free.
+        // Install the drop-in, unless another plugin's is in the slot.
         //
         // ⚠⚠ THIS IS THE OTHER HALF OF THE 1.2.1 FIX, and it was the more
         // embarrassing half. deactivate() has always REMOVED the drop-in, while
@@ -180,10 +180,42 @@ class Hostney_Cache {
         //
         // ⚠ ON A NETWORK, NOT FROM ONE SUBSITE (1.3.6): the file serves every site
         // of it (Hostney_Cache_Object_Cache::may_act_beyond_this_site()).
-        $dropin = new Hostney_Cache_Dropin();
-        if ( $dropin->get_status() === 'not_installed' && ( $network_wide || Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) ) {
-            $dropin->install();
+        if ( ! $network_wide && ! Hostney_Cache_Object_Cache::may_act_beyond_this_site() ) {
+            return;
         }
+
+        $dropin = new Hostney_Cache_Dropin();
+        if ( $dropin->get_status() === 'foreign' ) {
+            return;
+        }
+
+        // ⚠⚠ OUR DROP-IN CAN BE THERE ALREADY, AND THEN WHAT IT ANSWERS IS NOT TO BE
+        // TRUSTED (1.3.7). deactivate() removes it, so the usual reason is the bug
+        // 1.3.7 fixes: the site was switched off and on with an older version, the
+        // database says the plugin is active and the cache says it is not. This
+        // request read its settings from that cache - the list of active plugins too,
+        // which WordPress saves again right after this hook. Saved from the old copy,
+        // it would switch off every plugin activated since. So forget the old copy
+        // and let WordPress read the database.
+        if ( $this->object_cache->registry()->local_prefix() !== '' ) {
+            wp_cache_flush();
+            // The list in the database names this plugin already, and WordPress adds it
+            // once more. Named twice it could not be switched off again: deactivating
+            // takes out one entry.
+            add_filter( 'pre_update_option_active_plugins', array( $this, 'name_each_plugin_once' ) );
+        }
+
+        $dropin->install();
+    }
+
+    /**
+     * The list of active plugins without repeats. See activate().
+     *
+     * @param mixed $plugins
+     * @return mixed
+     */
+    public function name_each_plugin_once( $plugins ) {
+        return is_array( $plugins ) ? array_values( array_unique( $plugins ) ) : $plugins;
     }
 
     /**
@@ -228,6 +260,10 @@ class Hostney_Cache {
         // Remove our object cache drop-in, and only ours. Leaving it behind
         // would be worse than removing it: object-cache.php keeps loading after
         // the plugin is gone, so a deactivated plugin would still be caching.
+        //
+        // remove() also makes the copy this request has loaded let go of the
+        // cache. WordPress saves the list of active plugins after this function
+        // returns, and that must not end up in the cache just cleared.
         $dropin = new Hostney_Cache_Dropin();
         $dropin->remove();
     }

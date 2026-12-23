@@ -639,11 +639,14 @@ class Hostney_Cache_Admin {
             // On a FIRST install the prefix is unknowable here by construction:
             // it is defined by the drop-in, and the drop-in did not exist when
             // this request booted, so $GLOBALS['wp_object_cache'] is still the
-            // old one. flush_site() correctly declines, and declining is right -
-            // any keys already under our new prefix were written by our own
-            // drop-in from the same salt, so they are in our format and safe to
-            // read. On a REINSTALL over our own drop-in the prefix is known and
-            // this clears exactly this site.
+            // old one. flush_site() correctly declines. On a REINSTALL over our
+            // own drop-in the prefix is known and this clears exactly this site.
+            //
+            // ⚠ THIS ONLY FREES THE MEMORY. That nothing old is read again is
+            // install()'s doing: every installation starts with keys of its own.
+            // Until 1.3.7 this said that keys found under our prefix were "safe
+            // to read" because our own drop-in wrote them - they were as old as
+            // the last time it was there, and the site went back to them.
             $this->object_cache->flush_site();
             $this->object_cache->clear_availability_cache();
 

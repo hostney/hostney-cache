@@ -126,7 +126,7 @@ PREFIX=$(wpcli eval 'echo $GLOBALS["wp_object_cache"]->hostney_key_prefix();')
 [ "$(wpcli eval 'wp_cache_set( "hny_c3", 2, "e2e" ); var_export( wp_cache_decr( "hny_c3", 5, "e2e" ) );')" = 0 ]; check $? "decr below zero stops at 0"
 [ "$(wpcli eval 'wp_cache_delete( "hny_c4", "e2e" ); var_export( wp_cache_incr( "hny_c4", 1, "e2e" ) );')" = false ]; check $? "incr on a missing key: false"
 wpcli eval 'wp_cache_set( "hny_c5", 1, "e2e", 300 ); wp_cache_incr( "hny_c5", 1, "e2e" );' >/dev/null
-ttl=$(rcli PTTL "${PREFIX}1:e2e:hny_c5")
+ttl=$(rcli PTTL "$(rcli --scan --pattern "${PREFIX}*1:e2e:hny_c5")")
 [ "${ttl:-0}" -gt 250000 ]; check $? "a counter keeps its expiry when it changes (pttl $ttl)"
 wpcli eval 'wp_cache_set( "hny_hot", 0, "e2e" );' >/dev/null
 for _ in 1 2 3 4; do wpcli eval 'for ( $i = 0; $i < 50; $i++ ) { wp_cache_incr( "hny_hot", 1, "e2e" ); }' >/dev/null & done
@@ -147,7 +147,8 @@ wpw hostney-cache flush-site >"$OUT"; rc=$?
 # every site on the account's Redis until then.
 # (Not "no key under the prefix afterwards": the flushing process itself writes
 # alloptions and the cron lock back before it ends. A key planted straight into
-# Redis under the prefix shows the walk reached what WordPress never wrote.)
+# Redis under the prefix shows the walk reached what WordPress never wrote - and
+# what an earlier installation of the drop-in left: this one is not in the name.)
 wpcli cache set hny_probe 43 e2e >/dev/null
 rcli SET "${PREFIX}1:e2e:hny_planted" x >/dev/null
 rcli HSET hostney:cache:sites "$PREFIX" e2e >/dev/null

@@ -209,6 +209,28 @@ function wp_cache_supports( $feature ) {
  */
 class WP_Object_Cache {
 
+    /**
+     * When the plugin put this file here, in microseconds, as 13 hexadecimal
+     * digits. '' in a file that replaced one written by 1.3.6 or older.
+     *
+     * ⚠⚠ IT DECIDES WHICH KEYS THIS FILE MAY READ (enter_keyspace()): only what was
+     * cached since it was installed. While the file is gone, WordPress saves its
+     * settings in the database and nothing tells the cache, so whatever is still in
+     * there is out of date. Until 1.3.7 a new file simply read it again: switching
+     * the plugin off and on left it active in the database but off on the site, along
+     * with every other setting changed in between - and a second click changed
+     * nothing, because WordPress leaves the cache alone when the database already
+     * holds the value it is asked to save.
+     *
+     * ⚠ EVERY INSTALLATION GETS A NEW ONE, AN UPDATE KEEPS IT. The file was there all
+     * the time then, so what is cached is right and an update empties nobody's
+     * cache. Hostney_Cache_Dropin writes it in.
+     */
+    const INSTALLATION = '{{HOSTNEY_CACHE_INSTALLATION}}';
+
+    /** The key under which this site's newest installation is written down (enter_keyspace()). */
+    const NEWEST_KEY = 'newest-installation';
+
     /** @var Redis|Memcached|null */
     private $client = null;
 
@@ -229,6 +251,9 @@ class WP_Object_Cache {
 
     /** @var string Key prefix that isolates this site's keys from every other site on the account */
     private $key_prefix = '';
+
+    /** @var string What every key starts with: the prefix, then the installation it was cached under */
+    private $key_start = '';
 
     /** @var string Current blog prefix */
     private $blog_prefix = '';
@@ -289,6 +314,7 @@ LUA;
         global $blog_id;
 
         $this->key_prefix  = substr( md5( $this->site_salt() ), 0, 12 ) . ':';
+        $this->key_start   = $this->key_prefix;
         $this->blog_prefix = ( function_exists( 'is_multisite' ) && is_multisite() ? (int) $blog_id : 1 ) . ':';
 
         $this->connect();
@@ -417,14 +443,19 @@ LUA;
             // and every cached array comes back as "Array".
             $redis->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
 
-            // A socket that accepts a connection is not a server that answers.
-            if ( @$redis->ping() === false ) {
+            // The first question does two jobs. It asks which keys are current,
+            // and any answer shows that a server is there: a socket that accepts
+            // a connection is not a server that answers. false alone means
+            // "nothing written down yet"; an error leaves its text behind.
+            $newest = @$redis->get( $this->key_prefix . self::NEWEST_KEY );
+            if ( $newest === false && $redis->getLastError() !== null ) {
                 return false;
             }
 
             $this->client    = $redis;
             $this->engine    = 'redis';
             $this->connected = true;
+            $this->enter_keyspace( $newest );
             return true;
         } catch ( Exception $e ) {
             // phpredis THROWS on connection failure rather than returning
@@ -457,15 +488,67 @@ LUA;
             $mc->addServer( $socket, 0 );
         }
 
-        $version = @$mc->getVersion();
-        if ( empty( $version ) || $mc->getResultCode() !== Memcached::RES_SUCCESS ) {
+        // Which keys are current - and proof that a server answers, as with Redis.
+        $newest = @$mc->get( $this->key_prefix . self::NEWEST_KEY );
+        if ( ! in_array( $mc->getResultCode(), array( Memcached::RES_SUCCESS, Memcached::RES_NOTFOUND ), true ) ) {
             return false;
         }
 
         $this->client    = $mc;
         $this->engine    = 'memcached';
         $this->connected = true;
+        $this->enter_keyspace( $newest );
         return true;
+    }
+
+    /**
+     * Use only what was cached since this site's drop-in was last installed (see
+     * INSTALLATION). Everything older stays where it is and is never read again;
+     * the engine drops it when it needs the room.
+     *
+     * ⚠⚠ THE NEWEST INSTALLATION DECIDES, NOT THIS FILE'S OWN. Two copies of the
+     * file can be at work at once: PHP keeps a compiled copy, and goes on running the
+     * old one for a few seconds after the file changed - or until PHP restarts, on a
+     * site whose opcache.validate_timestamps is off - while WP-CLI reads the new one
+     * straight away. And two installs can share a cache on purpose
+     * (WP_CACHE_KEY_SALT). Each under its own keys would never hear what the other
+     * one saved, so the number is written down in the engine and the higher one wins.
+     *
+     * @param mixed $newest the number the engine holds, false when it holds none
+     */
+    private function enter_keyspace( $newest ) {
+        if ( ! is_string( $newest ) || ! preg_match( '/^[0-9a-f]{13}$/', $newest ) ) {
+            $newest = '';
+        }
+
+        // Always 13 digits, so comparing the text compares the numbers.
+        if ( strlen( self::INSTALLATION ) === 13 && strcmp( self::INSTALLATION, $newest ) > 0 ) {
+            $newest = self::INSTALLATION;
+            $this->backend_set( $this->key_prefix . self::NEWEST_KEY, $newest, 0 );
+        }
+
+        $this->key_start = $this->key_prefix . ( $newest === '' ? '' : $newest . ':' );
+    }
+
+    /**
+     * Let go of Redis or Memcached for the rest of this request.
+     *
+     * ⚠⚠ THE PLUGIN CALLS THIS THE MOMENT IT HAS REMOVED THIS FILE
+     * (Hostney_Cache_Dropin::remove()). Removing a file does not unload it: this
+     * object goes on answering until the request ends, and WordPress saves its list
+     * of active plugins AFTER a plugin's own deactivation code has run. Until 1.3.7
+     * that put the site's settings straight back into the cache that had just been
+     * cleared for good.
+     *
+     * What this request has already read stays in memory, and its transients go to
+     * the database from here on - as in every request after it.
+     */
+    public function hostney_disconnect() {
+        $this->client    = null;
+        $this->engine    = '';
+        $this->connected = false;
+
+        hostney_object_cache_not_external();
     }
 
     /* ── Backend primitives ──────────────────────────────────────────────
@@ -608,7 +691,7 @@ LUA;
             $group = 'default';
         }
 
-        $prefix = $this->key_prefix;
+        $prefix = $this->key_start;
 
         if ( ! isset( $this->global_groups[ $group ] ) ) {
             $prefix .= $this->blog_prefix;
@@ -1120,6 +1203,10 @@ LUA;
      * Returned unconditionally, not gated on $this->connected. The prefix is a
      * property of the SITE, not of the connection, and the registry and the
      * admin page both want it even when no engine is answering.
+     *
+     * The installation that follows it in a key (enter_keyspace()) is left out on
+     * purpose: the prefix alone finds everything this site ever cached, whichever
+     * installation of the file wrote it.
      */
     public function hostney_key_prefix() {
         return $this->key_prefix;

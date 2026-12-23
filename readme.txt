@@ -4,7 +4,7 @@ Tags: cache, nginx, redis, memcached, performance
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.6
+Stable tag: 1.3.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,6 +55,11 @@ After an update the cache is cleared, because a page cached before it can point 
 Both print one line of JSON.
 
 == Changelog ==
+
+= 1.3.7 =
+* Fix: with Redis or Memcached running, switching the plugin off and on again could leave it switched off. The site went back to the settings it had cached before, so WordPress kept showing the plugin as inactive however often it was activated, and other settings changed in between were undone too. A newly installed object cache drop-in no longer reads anything that was cached before it was installed
+* If this happened to your site, this update puts it right. Should WordPress still show the plugin as inactive after the update, activate it once more
+* Fix: installing the object cache drop-in on a full disk could leave half a file behind, and then no page of the site worked. The drop-in that was there now stays as it is, and the plugin page says what went wrong
 
 = 1.3.6 =
 * Fix: with Redis, counting in the object cache never worked: wp_cache_incr() and wp_cache_decr() answered false for every value saved with wp_cache_set() or wp_cache_add(). They now count as in WordPress itself, keep the value's expiry, and stay correct when many requests count at once

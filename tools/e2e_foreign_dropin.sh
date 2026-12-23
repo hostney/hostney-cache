@@ -163,13 +163,18 @@ fetch /wp-admin/
 
 # 1.3.6: the drop-in is written beside itself and renamed over, never truncated
 # in place - a request booting mid-write read an empty or half-written file.
-# A new inode = renamed; the same inode = written in place.
+# A second name for the file that is there tells: renamed over, the new file has
+# one name; written in place, it still has both. (Inode numbers alone do not: an
+# installation writes the file twice since 1.3.7, and the second one can get the
+# number of the file that was there before.)
 inode() { docker exec "$NAME-wp" stat -c %i /var/www/html/wp-content/object-cache.php; }
 tmp_left() { docker exec "$NAME-wp" sh -c 'ls -A /var/www/html/wp-content' | grep -c '\.tmp$'; }
-before=$(inode)
+names() { docker exec "$NAME-wp" stat -c %h /var/www/html/wp-content/object-cache.php; }
+docker exec "$NAME-wp" ln /var/www/html/wp-content/object-cache.php /var/www/html/wp-content/hny-second-name
+[ "$(names)" = 2 ]; check $? "the drop-in has a second name (control)"
 wpcli eval '$r = ( new Hostney_Cache_Dropin() )->install( true ); echo $r["success"] ? "ok" : $r["message"];' | grep -qx ok; check $? "a reinstall over our own drop-in succeeds"
-after=$(inode)
-[ -n "$before" ] && [ "$before" != "$after" ]; check $? "the drop-in is renamed into place, never rewritten in place (inode $before -> $after)"
+[ "$(names)" = 1 ]; check $? "the drop-in is renamed into place, never rewritten in place"
+docker exec "$NAME-wp" rm /var/www/html/wp-content/hny-second-name
 [ "$(tmp_left)" = 0 ]; check $? "no temporary file left in wp-content"
 # A wp-content the site cannot create files in, with the drop-in itself writable:
 # the install still works, written in place as before.

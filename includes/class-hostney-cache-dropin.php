@@ -39,6 +39,13 @@ class Hostney_Cache_Dropin {
     const VERSION_PLACEHOLDER = '{{HOSTNEY_CACHE_VERSION}}';
 
     /**
+     * Replaced with the number of this installation of the file: the drop-in reads
+     * only what was cached since then. See WP_Object_Cache::INSTALLATION in the
+     * template for what goes wrong without it.
+     */
+    const INSTALLATION_PLACEHOLDER = '{{HOSTNEY_CACHE_INSTALLATION}}';
+
+    /**
      * Version of the drop-in currently on disk.
      *
      * ⚠ THIS OPTION IS THE CHEAP GUARD, NOT THE TRUTH. maybe_upgrade() runs on
@@ -51,6 +58,9 @@ class Hostney_Cache_Dropin {
 
     /** Back-off after a failed rewrite, so a read-only wp-content is not retried every request. */
     const RETRY_TRANSIENT = 'hostney_cache_dropin_retry';
+
+    /** @var bool Whether start_over() already waits for the end of this request. */
+    private static $starts_over = false;
 
     /** Absolute path to the drop-in slot. */
     public function get_path() {
@@ -115,6 +125,25 @@ class Hostney_Cache_Dropin {
         return $matches[1];
     }
 
+    /**
+     * The installation number in the drop-in on disk, '' when it has none (written
+     * by 1.3.6 or older). Reads the whole file - only an update asks for it.
+     */
+    private function get_installation() {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading the drop-in
+        $contents = @file_get_contents( $this->get_path() );
+        if ( ! is_string( $contents ) || ! preg_match( "/const INSTALLATION = '([0-9a-f]{13})';/", $contents, $matches ) ) {
+            return '';
+        }
+
+        return $matches[1];
+    }
+
+    /** The time in microseconds as 13 hexadecimal digits: a later installation always has a higher number. */
+    private static function new_installation() {
+        return dechex( (int) ( microtime( true ) * 1000000 ) );
+    }
+
     /** Ours AND written by this version of the plugin. */
     public function is_current() {
         return $this->is_ours() && $this->get_version() === HOSTNEY_CACHE_VERSION;
@@ -167,8 +196,13 @@ class Hostney_Cache_Dropin {
      * bytes from the same template, so the race is harmless and not worth a lock.
      *
      * The rewrite does NOT affect the request that performs it - object-cache.php
-     * was loaded during bootstrap, long before plugins_loaded. install()
+     * was loaded during bootstrap, long before plugins_loaded. write()
      * invalidates opcache, so the next request gets the new file.
+     *
+     * ⚠ AN UPDATE KEEPS THE FILE'S INSTALLATION NUMBER, and with it everything the
+     * site has cached. The old file was in place until now and saw every change, so
+     * there is nothing out of date to leave behind - and a new number here would
+     * empty the cache of every site at once with each release.
      */
     public function maybe_upgrade() {
         if ( get_option( self::VERSION_OPTION ) === HOSTNEY_CACHE_VERSION ) {
@@ -193,18 +227,22 @@ class Hostney_Cache_Dropin {
             return;
         }
 
-        $result = $this->install();
-
-        if ( ! $result['success'] ) {
+        if ( $this->write( $this->get_installation() ) !== '' ) {
             // Back off rather than retrying on every request. wp-content being
             // unwritable is a real state on hardened installs and it does not
             // resolve itself within the hour.
             set_transient( self::RETRY_TRANSIENT, 1, HOUR_IN_SECONDS );
+            return;
         }
+
+        $this->record_version();
     }
 
     /**
-     * Install the drop-in.
+     * Install the drop-in, starting with an empty cache for this site.
+     *
+     * Over our own drop-in too: activate() does that when the plugin was off while
+     * the file was still there.
      *
      * @param bool                        $force   Overwrite a foreign drop-in.
      * @param Hostney_Cache_Backend|null  $backend The engine currently running, for the error message only.
@@ -227,16 +265,6 @@ class Hostney_Cache_Dropin {
             $warning = '';
         }
 
-        $dest   = $this->get_path();
-        $source = HOSTNEY_CACHE_PLUGIN_DIR . 'includes/object-cache-dropin.tpl';
-
-        if ( ! file_exists( $source ) ) {
-            return array(
-                'success' => false,
-                'message' => 'Drop-in template not found.',
-            );
-        }
-
         if ( $this->is_installed() && ! $this->is_ours() && ! $force ) {
             return array(
                 'success' => false,
@@ -244,47 +272,112 @@ class Hostney_Cache_Dropin {
             );
         }
 
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading local plugin file
-        $contents = file_get_contents( $source );
-        if ( $contents === false ) {
+        $error = $this->write( self::new_installation() );
+        if ( $error !== '' ) {
             return array(
                 'success' => false,
-                'message' => 'Could not read drop-in template.',
+                'message' => $error,
             );
         }
 
-        // Stamp the version. This is what lets a later plugin update recognise
-        // this file as stale - without it, a drop-in from any version is
-        // indistinguishable from a current one, which is the bug 1.2.1 fixes.
-        $contents = str_replace( self::VERSION_PLACEHOLDER, HOSTNEY_CACHE_VERSION, $contents );
+        $this->record_version();
 
-        $written = $this->write_whole( $dest, $contents );
-        if ( ! $written ) {
-            return array(
-                'success' => false,
-                'message' => 'Could not write object-cache.php. Check file permissions on wp-content/.',
-            );
-        }
-
-        // AFTER a confirmed write, never before. Recording the version on a
-        // failed write would tell maybe_upgrade() the repair had happened and
-        // leave the stale drop-in in place permanently.
-        // Autoload left at the default on purpose - see maybe_upgrade().
-        update_option( self::VERSION_OPTION, HOSTNEY_CACHE_VERSION );
-        delete_transient( self::RETRY_TRANSIENT );
-
-        // ⚠ LOAD-BEARING. object-cache.php is loaded during WordPress bootstrap,
-        // so opcache has the OLD file compiled and would keep serving it for the
-        // life of the process. Without this, installing appears to do nothing
-        // until the pool recycles.
-        if ( function_exists( 'opcache_invalidate' ) ) {
-            opcache_invalidate( $dest, true );
+        if ( ! self::$starts_over ) {
+            self::$starts_over = true;
+            add_action( 'shutdown', array( $this, 'start_over' ), PHP_INT_MAX );
         }
 
         return array(
             'success' => true,
             'message' => 'Object cache drop-in installed.' . $warning,
         );
+    }
+
+    /**
+     * The last thing a request does that installed the drop-in: start with an empty
+     * cache once more.
+     *
+     * ⚠⚠ THIS REQUEST IS NOT USING THE FILE IT INSTALLED. It loaded WordPress before
+     * the file was there, so everything it saves after install() reaches the database
+     * and nothing tells the cache - and WordPress adds a plugin to the list of active
+     * plugins only AFTER the plugin's activation code has run. A visitor arriving in
+     * between already has the new drop-in and caches the list without this plugin:
+     * on a busy site that alone would leave it switched off again. So whatever was
+     * cached before this request is done does not count.
+     */
+    public function start_over() {
+        if ( $this->is_ours() ) {
+            $this->write( self::new_installation() );
+        }
+    }
+
+    /**
+     * Write the drop-in from its template.
+     *
+     * @param string $installation Its number: new_installation() starts with an empty cache, the number of
+     *                             the file in place keeps what is cached.
+     * @return string '' when it is written, otherwise what went wrong.
+     */
+    private function write( $installation ) {
+        $dest   = $this->get_path();
+        $source = HOSTNEY_CACHE_PLUGIN_DIR . 'includes/object-cache-dropin.tpl';
+
+        if ( ! file_exists( $source ) ) {
+            return 'Drop-in template not found.';
+        }
+
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading local plugin file
+        $contents = file_get_contents( $source );
+        if ( $contents === false ) {
+            return 'Could not read drop-in template.';
+        }
+
+        // Stamp the version. This is what lets a later plugin update recognise
+        // this file as stale - without it, a drop-in from any version is
+        // indistinguishable from a current one, which is the bug 1.2.1 fixes.
+        $contents = str_replace(
+            array( self::VERSION_PLACEHOLDER, self::INSTALLATION_PLACEHOLDER ),
+            array( HOSTNEY_CACHE_VERSION, $installation ),
+            $contents
+        );
+
+        if ( ! $this->write_whole( $dest, $contents ) ) {
+            return 'Could not write object-cache.php. Check file permissions on wp-content/ and the free disk space.';
+        }
+
+        // ⚠ LOAD-BEARING. object-cache.php is loaded during WordPress bootstrap,
+        // so opcache has the OLD file compiled and would keep serving it for the
+        // life of the process. Without this, installing appears to do nothing
+        // until the pool recycles.
+        $this->forget_compiled( $dest );
+
+        return '';
+    }
+
+    /**
+     * Remember which version wrote the drop-in.
+     *
+     * AFTER a confirmed write, never before. Recording the version on a failed
+     * write would tell maybe_upgrade() the repair had happened and leave the stale
+     * drop-in in place permanently.
+     * Autoload left at the default on purpose - see maybe_upgrade().
+     */
+    private function record_version() {
+        update_option( self::VERSION_OPTION, HOSTNEY_CACHE_VERSION );
+        delete_transient( self::RETRY_TRANSIENT );
+    }
+
+    /**
+     * Have PHP drop its compiled copy of a file.
+     *
+     * Where several sites share one PHP the call is reserved (opcache.restrict_api):
+     * it would do nothing there but log a warning. PHP notices the change by itself
+     * within seconds.
+     */
+    private function forget_compiled( $path ) {
+        if ( function_exists( 'opcache_invalidate' ) && ! ini_get( 'opcache.restrict_api' ) ) {
+            opcache_invalidate( $path, true );
+        }
     }
 
     /**
@@ -302,6 +395,11 @@ class Hostney_Cache_Dropin {
      * Falls back to writing in place when the temporary file cannot be made -
      * a hardened wp-content the site user cannot create files in, while the
      * drop-in itself stays writable. That is how every install worked before.
+     *
+     * ⚠⚠ ONLY THEN (1.3.7). A temporary file that could be made but not filled means
+     * a full disk or a used-up quota. Writing in place would empty the working
+     * drop-in first and then fail as well, and half a PHP file there is a parse error
+     * on every page of the site.
      *
      * The temporary name ends in .tmp, never .php: for the moment it exists, a
      * visitor asking for it gets a file, not a script.
@@ -329,10 +427,25 @@ class Hostney_Cache_Dropin {
         }
         if ( file_exists( $tmp ) ) {
             wp_delete_file( $tmp );
+            if ( $written !== strlen( $contents ) ) {
+                return false;
+            }
         }
 
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Writing wp-content drop-in
-        return file_put_contents( $dest, $contents ) === strlen( $contents );
+        if ( @file_put_contents( $dest, $contents ) === strlen( $contents ) ) {
+            return true;
+        }
+
+        // It broke off half way - or the file could not be opened at all, and then
+        // this cannot open it either. An empty file is as good as none: WordPress
+        // uses its own cache.
+        if ( file_exists( $dest ) ) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Writing wp-content drop-in
+            @file_put_contents( $dest, '' );
+        }
+
+        return false;
     }
 
     /**
@@ -359,9 +472,7 @@ class Hostney_Cache_Dropin {
 
         // Invalidate BEFORE unlinking: after the file is gone opcache_invalidate
         // has nothing to act on, and the compiled copy would keep serving.
-        if ( function_exists( 'opcache_invalidate' ) ) {
-            opcache_invalidate( $path, true );
-        }
+        $this->forget_compiled( $path );
 
         // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Removing wp-content drop-in
         if ( ! unlink( $path ) ) {
@@ -369,6 +480,16 @@ class Hostney_Cache_Dropin {
                 'success' => false,
                 'message' => 'Could not remove object-cache.php. Check file permissions.',
             );
+        }
+
+        // ⚠⚠ THE FILE IS GONE, THE OBJECT CACHE THIS REQUEST LOADED FROM IT IS NOT.
+        // It has to let go before anything else is saved - the next line, and
+        // WordPress's own list of active plugins, which it writes after deactivate()
+        // has returned. A drop-in from 1.3.6 or older cannot; what it still writes is
+        // out of reach of the next installation.
+        if ( isset( $GLOBALS['wp_object_cache'] ) && is_object( $GLOBALS['wp_object_cache'] )
+            && method_exists( $GLOBALS['wp_object_cache'], 'hostney_disconnect' ) ) {
+            $GLOBALS['wp_object_cache']->hostney_disconnect();
         }
 
         // The recorded version described a file that no longer exists. Leaving
